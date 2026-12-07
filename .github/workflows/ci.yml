@@ -74,16 +74,18 @@ jobs:
           echo "no-args exit: $rc"
           [ "$rc" -eq 2 ] || { echo "::error::expected exit 2, got $rc"; exit 1; }
 
-      # The cloud runs no docker while it measures: `bench native` turns the
-      # merged compose config into systemd units (bench/src/native.zig) and
-      # refuses any key it does not implement (PR #22's `sysctls` would have
-      # stopped here). Plan every service the fleet runs, with the variables
-      # envPrefix() (suite.zig) passes, so such a key fails CI, not a night.
+      # The fleet has no docker: `bench native` turns the merged compose config
+      # the runner ships (`bench images`, the same command) into systemd units
+      # (bench/src/native.zig) and refuses any key it does not implement (PR
+      # #22's `sysctls` would have stopped here). Plan every service the fleet
+      # runs, with the variables envPrefix() (suite.zig) passes, so such a key
+      # fails CI, not a night. Bind sources stay relative, as shipped; `plan`
+      # resolves them against this directory as `prepare` does the payload's.
       - name: bench native plan (every cloud service)
         run: |
           set -euo pipefail
           docker compose -f compose.yaml -f compose.cloud.yaml --profile '*' \
-            config --no-interpolate --format json > "$RUNNER_TEMP/cloud.json"
+            config --no-interpolate --no-path-resolution --format json > "$RUNNER_TEMP/cloud.json"
           vars=(BACKEND0_IP=10.0.0.13 BACKEND1_IP=10.0.0.14 BACKEND2_IP=10.0.0.15 BACKEND3_IP=10.0.0.16
                 PROXY_PORT=18080 PROXY_TLS_PORT=19080 PROXY_H2=on PROXY_H3=on
                 ZOXY_FLAVOUR=release ZOXY_REF=v0.0.0 ZOXY_CPU=x86_64_v3)

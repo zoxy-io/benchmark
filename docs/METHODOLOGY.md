@@ -11,9 +11,10 @@ static config and the *same* enforced cpu/memory limits (service-level `cpus` /
 `mem_limit` — compose applies these without swarm); locally the whole stack is
 one compose project, in the cloud the very same `compose.yaml` runs across six
 VMs with a small overlay (`compose.cloud.yaml`: host networking, cpuset, peer
-IPs) — but not under docker: `bench native` runs each service as a systemd
-unit from its image's exported filesystem, with the same limits as cgroup
-settings, and no container engine running while anything is measured. **The measurement is one deterministic open-loop ramp** —
+IPs) — but not under docker: the CI runner builds every image and ships its
+filesystem with the run, and `bench native` runs each service as a systemd
+unit from it, with the same limits as cgroup settings; the fleet has no
+container engine at all. **The measurement is one deterministic open-loop ramp** —
 `bench` (wrk2-lineage, HdrHistogram, calling zrk's `runner.run` in-process) offers `START_RATE → MAX_RATE`
 over `RAMP_SECONDS`, and keeps offering at the scheduled rate even when the proxy
 falls behind (coordinated-omission corrected), so the offered axis is analytic
@@ -240,9 +241,9 @@ is the other half, and it is the half where proxies differ.
   process. The proxy is pinned to core `0` (cloud overlay `cpuset`, the unit's
   `AllowedCPUs`), and `bench native isolate` keeps the rest of the host off
   it: every other systemd slice (sshd, journald, the CPU/memory exporter) is
-  confined to the spare cores, which also take `docker build` (zoxy compiles
-  from source on test runs) before the measurement starts. The proxy's core is
-  its own, short of kernel threads and interrupts.
+  confined to the spare cores. Nothing compiles on the fleet: every image is
+  built on the CI runner before the fleet exists. The proxy's core is its
+  own, short of kernel threads and interrupts.
 - **Same ramp for every proxy**: never compare runs with different `MAX_RATE`,
   `RAMP_SECONDS` or `CONNECTIONS` — the shared offered axis depends on it.
   Recorded per run in `results/<runid>/<profile>/profile.json`.
@@ -280,9 +281,10 @@ is the other half, and it is the half where proxies differ.
     series carry on; a step on that night may still be the generator. The
     hosts' UDP buffers were raised the same day, which TCP does not use.
   - **The cloud stopped running proxies under docker (2026-12-07).** Docker
-    now only builds, pulls and exports images, and is stopped, with the
-    netfilter tables it leaves behind, before the first turn; each service
-    runs as a systemd unit from its image's filesystem (`bench native`,
+    now only builds, pulls and exports images, on the CI runner (`bench
+    images`, `bench/src/images.zig`); the fleet installs no container engine,
+    so nothing leaves netfilter tables behind. Each service runs as a systemd
+    unit from its image's filesystem (`bench native`,
     `bench/src/native.zig`), from the same merged compose config, with the
     same CPU quota, core, memory limit, ulimits, environment, mounts,
     entrypoint and user. What the proxies no longer pay for, all of it
@@ -301,7 +303,12 @@ is the other half, and it is the half where proxies differ.
     the exporter's). Every proxy moves together, but not by the same
     amount: the more syscalls and connections a proxy spends per request,
     the more it gains, so the trend steps on that night and the gaps
-    between proxies may move too.
+    between proxies may move too. **pingora moved from `native` to
+    x86-64-v3 the same night**: it was compiled on the proxy VM for that
+    VM's own CPU, and is now compiled on the runner, whose CPU is not the
+    fleet's, so it targets x86-64-v3 (AVX2), as zoxy's release does
+    (`compose.cloud.yaml`). Its record says which (`build_info` and a note);
+    whatever AVX-512 bought it before is part of that night's step.
   - **`MAX_RATE` moved once, from 100k to 40k (2026-11-15), right after the
     body did.** At 10 KiB the fastest knee on record is zoxy's 27.2k, so
     100k spent most of each ramp in overload; 40k keeps 1.5x over that best
@@ -347,7 +354,7 @@ is the other half, and it is the half where proxies differ.
   chart bisects to a release rather than a commit. Set `zoxy_ref` (bench/src/
   profile.zig) to `main`, a branch or a SHA to build from source instead — the
   only way to bench something unreleased. That path clones and compiles on the
-  fleet, and its clone layer is cache-busted on the GitHub commits API response
+  CI runner (as every image is built), and its clone layer is cache-busted on the GitHub commits API response
   for `$ZOXY_REF`, not on the ref string, so a `main` build always reflects
   main's current HEAD.
 - **Same balancing policy for every proxy**: the origin is a four-node pool and

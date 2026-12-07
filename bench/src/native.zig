@@ -2,19 +2,20 @@
 //! exported filesystem, with no container engine running during measurement.
 //!
 //! compose.yaml (+ compose.cloud.yaml) stays the one description of what runs.
-//! `prepare` asks compose for the resolved, uninterpolated spec and docker for
-//! the image, then unpacks the image into a plain directory. `start`
-//! interpolates the spec with the turn's variables and hands it to systemd:
-//! cgroup limits (cpus, cpuset, mem_limit), ulimits, bind mounts, the image's
-//! entrypoint, user, environment and stop signal. Docker is only the packaging
-//! tool: it builds and pulls, and `docker off` stops dockerd and containerd,
-//! and deletes the netfilter tables dockerd leaves behind, before anything is
-//! measured. `start` refuses to run while either is up.
+//! Docker is only the packaging tool, and only on the CI runner: `bench images`
+//! (images.zig) builds and pulls there, and `exportImages` writes each image's
+//! filesystem, its config and the merged, uninterpolated compose spec into
+//! `roots/`, which ships in the payload. The fleet has no docker at all:
+//! `prepare` unpacks a service's image from `roots/` into a plain directory,
+//! and `start` interpolates the spec with the turn's variables and hands it to
+//! systemd: cgroup limits (cpus, cpuset, mem_limit), ulimits, bind mounts, the
+//! image's entrypoint, user, environment and stop signal. `start` refuses to
+//! run if a docker engine is up anyway.
 //!
 //! What a container added and this does not: overlayfs, docker's default
 //! seccomp filter, the per-container network namespace (the cloud already ran
 //! host-networked), conntrack on every connection (dockerd's nat and `ct
-//! state` rules turn it on host-wide), a log pipe drained by dockerd (a unit's
+//! state` rules turned it on host-wide), a log pipe drained by dockerd (a unit's
 //! stdout and stderr append to a file), and healthchecks executed inside the
 //! measured cgroup every 30s. Everything else — the binaries, their
 //! libraries, configs, entrypoints — is byte-for-byte the image's.
@@ -31,7 +32,7 @@
 //! housekeeping pass.
 //!
 //! Every verb runs ON the fleet host, as root (`sudo ./bench native ...`), from
-//! the payload directory, where compose.yaml lives. `plan` is the exception: it
+//! the payload directory, where `roots/` lives. `plan` is the exception: it
 //! prints what `start` would run, for CI and for reading.
 
 const std = @import("std");
@@ -43,10 +44,21 @@ const remote = @import("remote.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// What `exportImages` writes on the runner, in the payload as `roots/`:
+///   compose.json             `docker compose config --no-interpolate
+///                            --no-path-resolution --format json`: bind sources
+///                            stay relative to the payload directory
+///   <service>/image.json     `docker image inspect`
+///   <service>/image.ref      the image reference the spec named, interpolated
+///   images/<id>.tar.gz       `docker export` of a container of that image, one
+///                            per image (the nginx proxy and the four backends
+///                            share one)
+pub const roots_dir = "roots";
+
 /// Everything `prepare` keeps, per service: `<state_root>/<service>/`.
-///   rootfs/        the image's filesystem (`docker export`, numeric owners)
-///   compose.json   `docker compose config --no-interpolate --format json`
-///   image.json     `docker image inspect`
+///   rootfs/        the image's filesystem (unpacked with numeric owners)
+///   compose.json   roots/compose.json with bind sources made absolute
+///   image.json     `docker image inspect`, from the runner
 ///   image.ref      the image reference the spec named, interpolated
 ///   turn/          rebuilt by every `start`: tmp/ (the service's /tmp),
 ///                  hosts (its /etc/hosts), output.log (its stdout and
@@ -58,9 +70,9 @@ pub const state_root = "/var/lib/bench/native";
 /// cores the proxy is pinned to.
 const bench_slice = "bench.slice";
 
-/// The compose files, relative to the payload directory. Same pair the suite
+/// The compose files, relative to the repository root. Same pair the suite
 /// builds with (suite.zig `Fleet.composeCmd`).
-const compose_files = "-f compose.yaml -f compose.cloud.yaml";
+pub const compose_files = "-f compose.yaml -f compose.cloud.yaml";
 
 pub const exporter_unit = "bench-exporter.service";
 pub const exporter_port: u16 = 8081;
@@ -68,15 +80,14 @@ pub const exporter_port: u16 = 8081;
 const usage =
     \\usage: bench native <verb> ...      (on a fleet host, as root, in the payload dir)
     \\
-    \\  prepare <service> [--if-present] [K=V...]  export the service's image to a plain directory
+    \\  prepare <service> [K=V...]                 unpack the service's image from roots/ (no-op if current)
     \\  start   <service> [--keep] [K=V...]        run it as a unit; wait until its healthcheck passes
     \\  stop    <service>... | --proxies           stop units and verify they are gone
-    \\  up      <service> [K=V...]                 prepare --if-present, docker off, start --keep
+    \\  up      <service> [K=V...]                 prepare, then start --keep
     \\  ps                                         running bench units (and `docker` if it runs)
     \\  logs    <service> [--tail-bytes N] [path]  this turn's output and journal, then files from its view
     \\  run     <service> <argv...>                one command inside the service's filesystem
     \\  image   <service>                          the image reference it was prepared from
-    \\  docker  on|off                             start the engine for builds / stop and verify
     \\  isolate                                    keep every other process off core 0
     \\  exporter [--port N]                        serve the units' cgroup CPU and memory
     \\  exporter-up [--port N]                     start the exporter as a unit, if not running
@@ -999,7 +1010,8 @@ const Out = struct {
     }
 };
 
-/// The engine, for builds and exports only.
+/// A container engine's units. The fleet installs none; a host that has one
+/// anyway (a hand-built test box, an image that ships it) must not run it.
 const docker_units = [_][]const u8{ "docker.socket", "docker.service", "containerd.service" };
 
 fn dockerActive(gpa: Allocator, io: Io) !bool {
@@ -1018,59 +1030,6 @@ fn dockerActive(gpa: Allocator, io: Io) !bool {
     }
     return false;
 }
-
-fn dockerOn(gpa: Allocator, io: Io) !void {
-    _ = try must(gpa, io, "start docker", &.{ "systemctl", "start", "docker.socket", "docker.service" }, 120 * std.time.ns_per_s);
-    // The socket answers before the daemon is ready.
-    var waited: u64 = 0;
-    while (waited < 60 * std.time.ns_per_s) : (waited += std.time.ns_per_s) {
-        const r = try run(gpa, io, &.{ "docker", "info", "--format", "{{.ServerVersion}}" }, 10 * std.time.ns_per_s);
-        defer gpa.free(r.stdout);
-        defer gpa.free(r.stderr);
-        if (r.ok()) return;
-        io.sleep(.fromNanoseconds(std.time.ns_per_s), .awake) catch {};
-    }
-    return error.DockerNotReady;
-}
-
-fn dockerOff(gpa: Allocator, io: Io) !void {
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(gpa);
-    try argv.appendSlice(gpa, &.{ "systemctl", "stop" });
-    try argv.appendSlice(gpa, &docker_units);
-    _ = try must(gpa, io, "stop docker", argv.items, 120 * std.time.ns_per_s);
-    if (try dockerActive(gpa, io)) {
-        std.debug.print("bench native: docker or containerd is still running after `systemctl stop`\n", .{});
-        return error.DockerStillRunning;
-    }
-    // A stopped dockerd leaves its netfilter tables behind, and a nat chain
-    // or a `ct state` match keeps conntrack tracking every packet of every
-    // connection on the host: the measured path would still pay for docker.
-    _ = try must(gpa, io, "remove docker's netfilter tables", &.{ "/bin/sh", "-c", netfilter_cleanup }, 60 * std.time.ns_per_s);
-}
-
-/// Deletes the tables dockerd made (iptables-nft's, marked by a DOCKER chain,
-/// or nftables-backend ones named docker*) and its bridge, then checks.
-/// Tables without a DOCKER chain are someone else's and stay.
-const netfilter_cleanup =
-    \\set -eu
-    \\if ! command -v nft >/dev/null 2>&1; then
-    \\  if iptables -t nat -S 2>/dev/null | grep -q DOCKER; then
-    \\    echo "nft is missing: docker's netfilter tables cannot be removed" >&2; exit 1
-    \\  fi
-    \\  exit 0
-    \\fi
-    \\docker_tables() {
-    \\  nft list tables | while read -r _ fam name; do
-    \\    case "$name" in docker*) echo "$fam $name"; continue;; esac
-    \\    if nft list table "$fam" "$name" | grep -q 'chain DOCKER'; then echo "$fam $name"; fi
-    \\  done
-    \\}
-    \\docker_tables | while read -r fam name; do nft delete table "$fam" "$name"; done
-    \\if ip link show docker0 >/dev/null 2>&1; then ip link delete docker0; fi
-    \\left=$(docker_tables)
-    \\if [ -n "$left" ]; then echo "docker's tables remain: $left" >&2; exit 1; fi
-;
 
 const Prepared = struct {
     compose: []const u8,
@@ -1093,34 +1052,130 @@ fn loadPrepared(arena: Allocator, io: Io, service: []const u8) !Prepared {
     };
 }
 
-/// Export the service's image into `<state_root>/<service>/rootfs`. Needs the
-/// engine; starts it if it is not running and leaves it running (`docker off`
-/// is the caller's, once every service on the host is prepared). With
-/// `if_present`, an earlier export is reused without touching the engine, as
-/// compose's `pull_policy: missing` reuses a local image.
-fn prepare(gpa: Allocator, arena: Allocator, io: Io, service: []const u8, vars: *const Vars, if_present: bool) !void {
+/// Unpack the service's image from the payload's `roots/` (`exportImages`)
+/// into `<state_root>/<service>/rootfs`. No engine: a plain tar. A no-op when
+/// the same image is already unpacked, so `up` can call it every profile.
+fn prepare(gpa: Allocator, arena: Allocator, io: Io, service: []const u8, vars: *const Vars) !void {
     try checkServiceName(service);
     const dir = try serviceDir(arena, service);
     const rootfs = try std.fmt.allocPrint(arena, "{s}/rootfs", .{dir});
     const image_json = try std.fmt.allocPrint(arena, "{s}/image.json", .{dir});
-    if (if_present and exists(io, image_json) and exists(io, rootfs)) {
-        std.debug.print("bench native: {s}: reusing its prepared filesystem\n", .{service});
-        return;
+
+    const shipped_inspect = readFile(arena, io, try std.fmt.allocPrint(arena, roots_dir ++ "/{s}/image.json", .{service})) catch {
+        std.debug.print("bench native: no image for '{s}' in {s}/: it failed to build on the runner, or `bench images` did not include it\n", .{ service, roots_dir });
+        return error.NotShipped;
+    };
+    const ref = std.mem.trim(u8, try readFile(arena, io, try std.fmt.allocPrint(arena, roots_dir ++ "/{s}/image.ref", .{service})), " \n");
+    const id = try imageId(arena, shipped_inspect);
+
+    // Bind sources relative to this payload directory, where the suite runs
+    // every verb: the runner's checkout path means nothing here.
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd_len = try Io.Dir.cwd().realPath(io, &cwd_buf);
+    const compose = try absolutize(arena, try readFile(arena, io, roots_dir ++ "/compose.json"), cwd_buf[0..cwd_len]);
+
+    // Validate before unpacking anything: a spec the runtime refuses should
+    // fail here, before the turn.
+    _ = try buildPlan(arena, compose, service, try ImageConfig.fromInspect(arena, shipped_inspect), vars);
+
+    const fresh = blk: {
+        if (!exists(io, rootfs)) break :blk false;
+        const old = readFile(arena, io, image_json) catch break :blk false;
+        const old_id = imageId(arena, old) catch break :blk false;
+        break :blk std.mem.eql(u8, old_id, id);
+    };
+    if (!fresh) {
+        const t0 = Io.Timestamp.now(io, .awake);
+        // --numeric-owner: the image's uids, not whatever the host's names map
+        // to. Into a scratch directory, then swapped, so a failed unpack never
+        // leaves a half-filled rootfs that a later `prepare` would reuse.
+        const script = try std.fmt.allocPrint(arena,
+            \\set -eu
+            \\dir={s}
+            \\rm -rf "$dir/rootfs.new"
+            \\mkdir -p "$dir/rootfs.new"
+            \\tar -xzf '{s}' --numeric-owner -C "$dir/rootfs.new"
+            \\rm -rf "$dir/rootfs"
+            \\mv "$dir/rootfs.new" "$dir/rootfs"
+        , .{ dir, try imageTarball(arena, roots_dir, id) });
+        _ = try must(gpa, io, "unpack image", &.{ "/bin/sh", "-c", script }, 600 * std.time.ns_per_s);
+        const secs = @as(f64, @floatFromInt(t0.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds)) / std.time.ns_per_s;
+        std.debug.print("bench native: {s}: unpacked {s} in {d:.0}s\n", .{ service, ref, secs });
+    } else {
+        std.debug.print("bench native: {s}: {s} already unpacked\n", .{ service, ref });
     }
 
-    if (!try dockerActive(gpa, io)) try dockerOn(gpa, io);
+    try writeFile(io, try std.fmt.allocPrint(arena, "{s}/compose.json", .{dir}), compose);
+    try writeFile(io, image_json, shipped_inspect);
+    try writeFile(io, try std.fmt.allocPrint(arena, "{s}/image.ref", .{dir}), ref);
+}
 
+/// `roots/images/<hex>.tar.gz` for an image id `sha256:<hex>`.
+pub fn imageTarball(arena: Allocator, roots: []const u8, id: []const u8) ![]const u8 {
+    const hex = if (std.mem.startsWith(u8, id, "sha256:")) id["sha256:".len..] else return error.BadImageId;
+    if (hex.len != 64) return error.BadImageId;
+    for (hex) |c| if (!std.ascii.isHex(c)) return error.BadImageId;
+    return std.fmt.allocPrint(arena, "{s}/images/{s}.tar.gz", .{ roots, hex });
+}
+
+/// The compose spec with every relative bind source joined onto `base`
+/// (compose's `--no-path-resolution` leaves them as written, `./proxies/...`).
+pub fn absolutize(arena: Allocator, compose_json: []const u8, base: []const u8) ![]const u8 {
+    var root = try std.json.parseFromSliceLeaky(std.json.Value, arena, compose_json, .{});
+    const services = (root.object.getPtr("services") orelse return error.BadCompose);
+    if (services.* != .object) return error.BadCompose;
+    var it = services.object.iterator();
+    while (it.next()) |e| {
+        if (e.value_ptr.* != .object) continue;
+        const vols = e.value_ptr.object.getPtr("volumes") orelse continue;
+        if (vols.* != .array) continue;
+        for (vols.array.items) |*v| {
+            if (v.* != .object) continue;
+            const src = v.object.getPtr("source") orelse continue;
+            if (src.* != .string or src.string.len == 0 or src.string[0] == '/') continue;
+            var rel = src.string;
+            while (std.mem.startsWith(u8, rel, "./")) rel = rel[2..];
+            // `..` would leave the payload; nothing in the spec needs it.
+            var parts = std.mem.splitScalar(u8, rel, '/');
+            while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return error.BadVolumes;
+            src.* = .{ .string = try std.fmt.allocPrint(arena, "{s}/{s}", .{ std.mem.trimEnd(u8, base, "/"), rel }) };
+        }
+    }
+    return std.json.Stringify.valueAlloc(arena, root, .{});
+}
+
+/// The runner's half of `prepare` (`bench images`): for each service, its
+/// image (pulled if compose did not build it) into `out`, as `roots_dir`
+/// documents. Needs docker and the compose files in the current directory.
+/// A service that fails is reported and skipped; the rest still export.
+pub fn exportImages(
+    gpa: Allocator,
+    arena: Allocator,
+    io: Io,
+    out: []const u8,
+    services: []const []const u8,
+    vars: *const Vars,
+    failed: *std.StringArrayHashMapUnmanaged([]const u8),
+) !void {
     const cfg = try must(gpa, io, "compose config", &.{
-        "/bin/sh", "-c", "docker compose " ++ compose_files ++ " --profile '*' config --no-interpolate --format json",
+        "/bin/sh", "-c", "docker compose " ++ compose_files ++ " --profile '*' config --no-interpolate --no-path-resolution --format json",
     }, 60 * std.time.ns_per_s);
-    // Validate before exporting anything: a spec the runtime refuses should
-    // fail here, at build time, not at the turn.
-    const probe = try buildPlan(arena, cfg.stdout, service, null, vars);
-    _ = probe;
-
-    // The image reference, interpolated as compose would.
+    _ = try must(gpa, io, "roots dir", &.{ "mkdir", "-p", try std.fmt.allocPrint(arena, "{s}/images", .{out}) }, 30 * std.time.ns_per_s);
+    try writeFile(io, try std.fmt.allocPrint(arena, "{s}/compose.json", .{out}), cfg.stdout);
     const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, cfg.stdout, .{});
-    const spec = root.object.get("services").?.object.get(service).?.object;
+    const specs = root.object.get("services") orelse return error.BadCompose;
+
+    for (services) |service| {
+        exportOne(gpa, arena, io, out, specs, service, vars) catch |e| {
+            std.debug.print("bench images: [{s}] EXPORT FAILED: {s}\n", .{ service, @errorName(e) });
+            try failed.put(arena, service, try std.fmt.allocPrint(arena, "its image could not be pulled or exported on the runner ({s})", .{@errorName(e)}));
+        };
+    }
+}
+
+fn exportOne(gpa: Allocator, arena: Allocator, io: Io, out: []const u8, specs: std.json.Value, service: []const u8, vars: *const Vars) !void {
+    try checkServiceName(service);
+    const spec = (specs.object.get(service) orelse return error.NoSuchService).object;
     const ref = try interpolate(arena, strOr(spec.get("image"), ""), vars);
     if (ref.len == 0) return error.NoImage;
 
@@ -1132,7 +1187,7 @@ fn prepare(gpa: Allocator, arena: Allocator, io: Io, service: []const u8, vars: 
             const pull = try run(gpa, io, &.{ "docker", "pull", "--quiet", ref }, 300 * std.time.ns_per_s);
             if (pull.ok()) break;
             if (attempt >= 3) {
-                std.debug.print("bench native: docker pull {s} failed:\n{s}{s}", .{ ref, pull.stdout, pull.stderr });
+                std.debug.print("bench images: docker pull {s} failed:\n{s}{s}", .{ ref, pull.stdout, pull.stderr });
                 return error.PullFailed;
             }
             io.sleep(.fromNanoseconds(10 * std.time.ns_per_s), .awake) catch {};
@@ -1140,39 +1195,27 @@ fn prepare(gpa: Allocator, arena: Allocator, io: Io, service: []const u8, vars: 
         inspect = try must(gpa, io, "image inspect", &.{ "docker", "image", "inspect", ref }, 60 * std.time.ns_per_s);
     }
     const id = try imageId(arena, inspect.stdout);
-
-    // Same image already unpacked: nothing to do.
-    const fresh = blk: {
-        if (!exists(io, rootfs)) break :blk false;
-        const old = readFile(arena, io, image_json) catch break :blk false;
-        const old_id = imageId(arena, old) catch break :blk false;
-        break :blk std.mem.eql(u8, old_id, id);
-    };
-    if (!fresh) {
+    const tarball = try imageTarball(arena, out, id);
+    if (!exists(io, tarball)) {
         const t0 = Io.Timestamp.now(io, .awake);
-        // --numeric-owner: the image's uids, not whatever the host's names map
-        // to. Into a scratch directory, then swapped, so a failed export
-        // never leaves a half-filled rootfs that `if_present` would reuse.
+        // A container's filesystem, as `docker run` would see it (the image's
+        // layers flattened, owners numeric in the tar), never started.
         const script = try std.fmt.allocPrint(arena,
             \\set -eu
-            \\dir={s}
-            \\rm -rf "$dir/rootfs.new"
-            \\mkdir -p "$dir/rootfs.new"
-            \\cid=$(docker create {s})
+            \\cid=$(docker create '{s}')
             \\trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
-            \\docker export "$cid" | tar -x --numeric-owner -C "$dir/rootfs.new"
-            \\rm -rf "$dir/rootfs"
-            \\mv "$dir/rootfs.new" "$dir/rootfs"
-        , .{ dir, ref });
-        _ = try must(gpa, io, "export image", &.{ "/bin/sh", "-c", script }, 600 * std.time.ns_per_s);
+            \\docker export "$cid" | gzip -6 > '{s}.part'
+            \\mv '{s}.part' '{s}'
+        , .{ ref, tarball, tarball, tarball });
+        _ = try must(gpa, io, "export image", &.{ "/bin/bash", "-o", "pipefail", "-c", script }, 900 * std.time.ns_per_s);
         const secs = @as(f64, @floatFromInt(t0.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds)) / std.time.ns_per_s;
-        std.debug.print("bench native: {s}: exported {s} in {d:.0}s\n", .{ service, ref, secs });
+        std.debug.print("bench images: [{s}] exported {s} in {d:.0}s\n", .{ service, ref, secs });
     } else {
-        std.debug.print("bench native: {s}: {s} already exported\n", .{ service, ref });
+        std.debug.print("bench images: [{s}] {s} (already exported)\n", .{ service, ref });
     }
-
-    try writeFile(io, try std.fmt.allocPrint(arena, "{s}/compose.json", .{dir}), cfg.stdout);
-    try writeFile(io, image_json, inspect.stdout);
+    const dir = try std.fmt.allocPrint(arena, "{s}/{s}", .{ out, service });
+    _ = try must(gpa, io, "service dir", &.{ "mkdir", "-p", dir }, 30 * std.time.ns_per_s);
+    try writeFile(io, try std.fmt.allocPrint(arena, "{s}/image.json", .{dir}), inspect.stdout);
     try writeFile(io, try std.fmt.allocPrint(arena, "{s}/image.ref", .{dir}), ref);
 }
 
@@ -1249,7 +1292,7 @@ fn start(gpa: Allocator, arena: Allocator, io: Io, service: []const u8, vars: *c
 
     // The point of the runtime: nothing of the engine's shares the host.
     if (try dockerActive(gpa, io)) {
-        std.debug.print("bench native: refusing to start {s}: docker or containerd is running (`bench native docker off`)\n", .{service});
+        std.debug.print("bench native: refusing to start {s}: docker or containerd is running on this host (systemctl stop docker.socket docker.service containerd.service)\n", .{service});
         return error.DockerRunning;
     }
 
@@ -1683,12 +1726,11 @@ pub fn dispatch(init: std.process.Init, args: []const [:0]const u8) !void {
         const vars = parseVars(arena, kvs.items) catch fail("{s}: arguments after the service are K=V", .{verb});
         const svc: []const u8 = rest[0];
         if (std.mem.eql(u8, verb, "prepare")) {
-            prepare(arena, arena, io, svc, &vars, flags.contains("--if-present")) catch |e| fail("prepare {s}: {s}", .{ svc, @errorName(e) });
+            prepare(arena, arena, io, svc, &vars) catch |e| fail("prepare {s}: {s}", .{ svc, @errorName(e) });
         } else if (std.mem.eql(u8, verb, "start")) {
             start(arena, arena, io, svc, &vars, flags.contains("--keep")) catch |e| fail("start {s}: {s}", .{ svc, @errorName(e) });
         } else {
-            prepare(arena, arena, io, svc, &vars, true) catch |e| fail("up {s}: prepare: {s}", .{ svc, @errorName(e) });
-            dockerOff(arena, io) catch |e| fail("up {s}: docker off: {s}", .{ svc, @errorName(e) });
+            prepare(arena, arena, io, svc, &vars) catch |e| fail("up {s}: prepare: {s}", .{ svc, @errorName(e) });
             start(arena, arena, io, svc, &vars, true) catch |e| fail("up {s}: start: {s}", .{ svc, @errorName(e) });
         }
         return;
@@ -1734,16 +1776,6 @@ pub fn dispatch(init: std.process.Init, args: []const [:0]const u8) !void {
         try w.print("{s}\n", .{prep.ref});
         return;
     }
-    if (std.mem.eql(u8, verb, "docker")) {
-        if (rest.len != 1) usageExit();
-        if (std.mem.eql(u8, rest[0], "on")) {
-            dockerOn(arena, io) catch |e| fail("docker on: {s}", .{@errorName(e)});
-        } else if (std.mem.eql(u8, rest[0], "off")) {
-            dockerOff(arena, io) catch |e| fail("docker off: {s}", .{@errorName(e)});
-            std.debug.print("bench native: docker and containerd are stopped\n", .{});
-        } else usageExit();
-        return;
-    }
     if (std.mem.eql(u8, verb, "exec-as")) execAs(arena, init.minimal.environ, rest);
     if (std.mem.eql(u8, verb, "isolate")) return isolate(arena, arena, io) catch |e| fail("isolate: {s}", .{@errorName(e)});
     if (std.mem.eql(u8, verb, "exporter") or std.mem.eql(u8, verb, "exporter-up")) {
@@ -1756,7 +1788,12 @@ pub fn dispatch(init: std.process.Init, args: []const [:0]const u8) !void {
     }
     if (std.mem.eql(u8, verb, "plan")) {
         if (rest.len < 3 or !std.mem.eql(u8, rest[1], "--compose")) usageExit();
-        const compose = Io.Dir.cwd().readFileAlloc(io, rest[2], arena, .limited(64 << 20)) catch |e| fail("plan: {s}: {s}", .{ rest[2], @errorName(e) });
+        const raw = Io.Dir.cwd().readFileAlloc(io, rest[2], arena, .limited(64 << 20)) catch |e| fail("plan: {s}: {s}", .{ rest[2], @errorName(e) });
+        // Relative bind sources resolve against the current directory, as
+        // `prepare` resolves them against the payload directory.
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd_len = Io.Dir.cwd().realPath(io, &cwd_buf) catch |e| fail("plan: {s}", .{@errorName(e)});
+        const compose = absolutize(arena, raw, cwd_buf[0..cwd_len]) catch |e| fail("plan: {s}", .{@errorName(e)});
         var kvs: std.ArrayList([]const u8) = .empty;
         for (rest[3..]) |a| try kvs.append(arena, a);
         const vars = parseVars(arena, kvs.items) catch fail("plan: arguments after the compose file are K=V", .{});
@@ -1991,6 +2028,37 @@ test "the systemd-run line carries mounts, env and the command verbatim" {
             return error.TestExpectedEqual;
         }
     }
+}
+
+test "the shipped spec's relative bind sources land in the payload directory" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const shipped =
+        \\{"services":{"nginx":{"image":"nginx:1.31-alpine","network_mode":"host",
+        \\  "volumes":[{"type":"bind","source":"./proxies/nginx/nginx.conf.template","target":"/etc/nginx/templates/nginx.conf.template","read_only":true},
+        \\             {"type":"bind","source":"/etc/ssl/certs","target":"/etc/ssl/certs","read_only":true}]},
+        \\ "backend0":{"image":"nginx:1.31-alpine"}}}
+    ;
+    const out = try absolutize(arena, shipped, "/home/ubuntu/bench/");
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, out, .{});
+    const vols = v.object.get("services").?.object.get("nginx").?.object.get("volumes").?.array.items;
+    try std.testing.expectEqualStrings("/home/ubuntu/bench/proxies/nginx/nginx.conf.template", vols[0].object.get("source").?.string);
+    // Absolute stays as written.
+    try std.testing.expectEqualStrings("/etc/ssl/certs", vols[1].object.get("source").?.string);
+
+    // `..` would reach outside the payload.
+    const escaping = "{\"services\":{\"x\":{\"volumes\":[{\"type\":\"bind\",\"source\":\"./../etc\",\"target\":\"/x\"}]}}}";
+    try std.testing.expectError(error.BadVolumes, absolutize(arena, escaping, "/home/ubuntu/bench"));
+}
+
+test "one tarball per image, named by its id" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const id = "sha256:" ++ "abababababababababababababababababababababababababababababababab";
+    try std.testing.expectEqualStrings("roots/images/" ++ "abababababababababababababababababababababababababababababababab" ++ ".tar.gz", try imageTarball(a.allocator(), roots_dir, id));
+    try std.testing.expectError(error.BadImageId, imageTarball(a.allocator(), roots_dir, "sha256:../../etc"));
+    try std.testing.expectError(error.BadImageId, imageTarball(a.allocator(), roots_dir, "abc"));
 }
 
 test "an image's user is resolved in its own passwd, not the host's" {

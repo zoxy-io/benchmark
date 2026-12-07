@@ -493,7 +493,9 @@ Check, in this order:
 gh workflow run nightly.yml --repo "$GH_REPO" --ref main   # defaults: c1k,c10k x 5 proxies
 ```
 
-Expect roughly: 4 min boot, 5-20 min of cold docker builds, then
+Expect roughly: 5-20 min of cold docker builds on the runner (pingora and
+the Zig toolchain come from the Actions cache after the first night), 4 min
+boot, then
 2 profiles x 5 proxies x ~350 s ≈ 58 min. If it approaches the 150-minute job
 timeout, cut the proxy list rather than raising the timeout.
 

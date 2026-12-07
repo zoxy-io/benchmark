@@ -1,8 +1,9 @@
-# Cloud overlay. The cloud runs no container engine while it measures: `bench
-# native` (bench/src/native.zig) reads compose.yaml merged with this file
-# (`docker compose ... config`) and runs each service as a systemd unit from
-# its image's exported root. Keys it does not implement are refused, not
-# ignored, so whatever is written here is what runs.
+# Cloud overlay. The fleet has no container engine: the CI runner builds and
+# exports every image and this file merged with compose.yaml (`bench images`,
+# bench/src/images.zig), and `bench native` (bench/src/native.zig) runs each
+# service as a systemd unit from its image's exported root. Keys it does not
+# implement are refused, not ignored, so whatever is written here is what
+# runs.
 #  1. network_mode: host, required: a unit shares the host's network, so no
 #     bridge NAT on the measured path.
 #  2. cpuset pinning for the proxy (the unit's AllowedCPUs).
@@ -63,4 +64,9 @@ services:
     <<: *host-net
     cpuset: "0"
     extra_hosts: *backend-hosts
+    build:
+      args:
+        # Built on the CI runner, not on the fleet (`bench images`): `native`
+        # would be the runner's CPU. x86-64-v3 (AVX2), as zoxy's release is.
+        PINGORA_TARGET_CPU: x86-64-v3
 

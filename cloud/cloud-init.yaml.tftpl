@@ -6,7 +6,7 @@
 
 users:
   - name: ubuntu
-    groups: [sudo, docker]
+    groups: [sudo]
     shell: /bin/bash
     sudo: "ALL=(ALL) NOPASSWD:ALL"
     ssh_authorized_keys:
@@ -21,14 +21,6 @@ ssh_keys:
 ssh_genkeytypes: [ed25519]
 
 write_files:
-  # Docker only builds, pulls and exports images here (`bench native`), and is
-  # stopped before anything is measured. The classic overlay2 store, which the
-  # build and image-cache steps run on (chosen for cAdvisor, which the cloud
-  # no longer runs).
-  - path: /etc/docker/daemon.json
-    content: |
-      { "features": { "containerd-snapshotter": false } }
-
   # Without these the kernel caps the proxy and the loadgen's ephemeral ports.
   - path: /etc/sysctl.d/99-bench.conf
     content: |
@@ -74,8 +66,9 @@ write_files:
       ubuntu soft memlock unlimited
       ubuntu hard memlock unlimited
 
-  # needrestart restarts services mid-run after package_update (it restarted
-  # docker and killed run #15).
+  # needrestart restarts services after a package install (it restarted docker
+  # and killed run #15). Nothing installs packages at boot any more; this
+  # stays so a future install cannot do it again.
   # `l` = list only; the fleet is torn down after the run anyway.
   - path: /etc/needrestart/conf.d/99-bench.conf
     content: |
@@ -116,57 +109,7 @@ write_files:
         get) curl -sfS -H "Authorization: Bearer $tok" -o "$3" "$base/$2" ;;
         put) curl -sfS -X PUT -H "Authorization: Bearer $tok" --data-binary "@$3" "$base/$2" ;;
         say) printf '%s\n' "$3" | curl -sfS -X PUT -H "Authorization: Bearer $tok" --data-binary @- "$base/$2" ;;
-        # Bucket root, for objects that must outlive the run (image cache):
-        # nothing reads another run's runs/<runid>/ prefix.
-        get-shared) curl -sfS -H "Authorization: Bearer $tok" -o "$3" "$bucket/$2" ;;
-        put-shared) curl -sfS -X PUT -H "Authorization: Bearer $tok" --data-binary "@$3" "$bucket/$2" ;;
-        *)   echo "usage: bench-os get|put|say|get-shared|put-shared <object> <file|text>" >&2; exit 2 ;;
-      esac
-
-  # Restore/save deterministic proxy images via Object Storage. pingora (fully
-  # pinned, ~470s build) is cached; zoxy tracks floating main and is not.
-  # The key must hash every build input plus the CPU model (native builds), or
-  # a stale image gets benchmarked silently. Watch the suite log for "restored"
-  # vs "built in" when changing this.
-  - path: /usr/local/bin/bench-image-cache
-    permissions: "0755"
-    content: |
-      #!/bin/bash
-      set -uo pipefail
-      set -a; . /etc/bench/env; set +a
-
-      op=$${1:?usage: bench-image-cache restore|save <name> <image-tag>}
-      name=$${2:?}
-      tag=$${3:?}
-      ctx="/home/ubuntu/bench/proxies/$name"
-      [ -d "$ctx" ] || exit 1
-
-      # every build input, plus this host's CPU model
-      key=$( { find "$ctx" -type f -print0 | sort -z | xargs -0 cat;
-               grep -m1 '^model name' /proc/cpuinfo; } \
-             | sha256sum | cut -c1-16 )
-      obj="cache/$name-$key.tar"
-
-      # -shared: RUNID-namespaced objects are invisible to other runs.
-      case "$op" in
-        restore)
-          bench-os get-shared "$obj" /tmp/$name-cache.tar >/dev/null 2>&1 \
-            || { echo "image cache: miss $name ($key)" >&2; exit 1; }
-          docker load -i /tmp/$name-cache.tar >/dev/null 2>&1 \
-            || { echo "image cache: unreadable $name ($key)" >&2; exit 1; }
-          docker image inspect "$tag" >/dev/null 2>&1 \
-            || { echo "image cache: $obj carries no $tag" >&2; exit 1; }
-          echo "image cache: restored $name ($key)"
-          ;;
-        save)
-          docker save "$tag" -o /tmp/$name-cache.tar 2>/dev/null \
-            || { echo "image cache: nothing tagged $tag to save" >&2; exit 0; }
-          bench-os put-shared "$obj" /tmp/$name-cache.tar >/dev/null 2>&1 \
-            && echo "image cache: saved $name ($key)" \
-            || echo "image cache: upload failed for $obj" >&2
-          rm -f /tmp/$name-cache.tar
-          ;;
-        *) exit 2 ;;
+        *)   echo "usage: bench-os get|put|say <object> <file|text>" >&2; exit 2 ;;
       esac
 
   # payload.tar is uploaded before apply; the retry covers the NAT route and
@@ -237,12 +180,11 @@ write_files:
           "ubuntu@$1" "$2"
       }
 
-      # sshd is up long before docker and the payload. `cloud-init status
-      # --wait` exits 2 on mere warnings, so its status is ignored. Docker is
-      # installed but stopped (runcmd); `bench native` starts it to build.
+      # sshd is up long before the payload. `cloud-init status --wait` exits 2
+      # on mere warnings, so its status is ignored.
       wait_peer() {
         for _ in $(seq 1 120); do
-          if peer "$1" 'cloud-init status --wait >/dev/null 2>&1; test -x ~/bench/bench && command -v docker >/dev/null && command -v nft >/dev/null'; then
+          if peer "$1" 'cloud-init status --wait >/dev/null 2>&1; test -x ~/bench/bench && test -s ~/bench/roots/manifest.json'; then
             return 0
           fi
           sleep 10
@@ -334,7 +276,7 @@ write_files:
     content: |
       [Unit]
       Description=zoxy-benchmark self-driving suite
-      # No docker: it is stopped on every host while the suite measures.
+      # No docker anywhere on the fleet (images come in the payload).
       Wants=network-online.target
       After=network-online.target
 
@@ -359,36 +301,13 @@ write_files:
 bootcmd:
   - systemctl mask --now unattended-upgrades.service apt-daily.timer apt-daily.service apt-daily-upgrade.timer apt-daily-upgrade.service || true
 
-apt:
-  sources:
-    docker:
-      source: "deb [signed-by=$KEY_FILE] https://download.docker.com/linux/ubuntu $RELEASE stable"
-      keyid: 9DC858229FC7DD38854AE2D88D81803C0EBFCD88
-
-package_update: true
-
 runcmd:
   - sysctl --system
-  # Pin docker-ce to var.docker_version; the other packages to whatever is
-  # newest at boot, so at least fixed for this VM's life.
-  - >-
-    VERSION=$(apt-cache madison docker-ce | awk '$3 ~ /${docker_version}/ {print $3; exit}');
-    CONTAINERD_VERSION=$(apt-cache madison containerd.io | awk 'NR==1{print $3}');
-    BUILDX_VERSION=$(apt-cache madison docker-buildx-plugin | awk 'NR==1{print $3}');
-    COMPOSE_VERSION=$(apt-cache madison docker-compose-plugin | awk 'NR==1{print $3}');
-    apt-get install -y docker-ce=$VERSION docker-ce-cli=$VERSION
-    containerd.io=$CONTAINERD_VERSION docker-buildx-plugin=$BUILDX_VERSION
-    docker-compose-plugin=$COMPOSE_VERSION nftables
-  - apt-mark hold docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  # No container engine: the services run as systemd units (`bench native`,
+  # bench/src/native.zig) from images the CI runner built and exported into
+  # the payload's roots/ (`bench images`). Nothing on the fleet installs
+  # docker, so nothing leaves its netfilter tables (and conntrack) behind.
   - /usr/local/bin/bench-payload
-  # Installed for building, pulling and exporting images, never running while
-  # the suite measures: the services run as systemd units (`bench native`,
-  # bench/src/native.zig), which starts docker for a build phase and stops it
-  # after. Disabled so nothing brings it back at boot; `docker off` also
-  # removes the netfilter tables the install left, which would otherwise
-  # keep conntrack on every connection on the host.
-  - systemctl disable docker.socket docker.service containerd.service
-  - /home/ubuntu/bench/bench native docker off
   # One boot-ok object per role (ycs.Keys.bootOk), so a missing one names the
   # host that failed.
   - bench-os say boot-ok.${role} "${role} ready"

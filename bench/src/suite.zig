@@ -10,6 +10,7 @@ const net = std.Io.net;
 const artifact = @import("artifact.zig");
 const cadvisor = @import("cadvisor.zig");
 const native_rt = @import("native.zig");
+const images = @import("images.zig");
 const profile = @import("profile.zig");
 const ramp = @import("ramp.zig");
 const redact = @import("redact.zig");
@@ -102,11 +103,10 @@ const deadline = struct {
     /// Per pool member, started in sequence. Not in `turn`: runs once before
     /// any turn, and a failure aborts the whole profile.
     const backend_up: u64 = 180 * std.time.ns_per_s;
+    /// Unpacking one image on the proxy host (`bench native prepare`). Builds
+    /// are bounded in images.zig. Not counted in `turn`: the image phase runs
+    /// before any turn.
     const build: u64 = 900 * std.time.ns_per_s;
-    /// `build` bounds one attempt. Not counted in `turn`: the build phase
-    /// runs before any turn.
-    const build_attempts: u32 = 2;
-    const build_retry_backoff: u64 = 15 * std.time.ns_per_s;
     const start: u64 = 120 * std.time.ns_per_s;
     /// Retries transient pull/port-bind failures (runs #26, #30). MUST stay
     /// counted in `turn`, or retries re-introduce the run #24 inversion.
@@ -253,18 +253,6 @@ fn selfExe(arena: Allocator) ![]const u8 {
     return arena.dupe(u8, buf[0..@intCast(got)]);
 }
 
-/// Must match the `FROM` in proxies/zoxy/Dockerfile. A mismatch fails zoxy's
-/// build loudly on a missing image, which is the right way for it to fail.
-const zig_toolchain_tag = "zoxy-bench/zig:0.17.1";
-
-/// The cache tag for a proxy whose image is a pure function of this repo, else
-/// null. zoxy is excluded: it tracks a moving ref, and a wrongly-keyed cache
-/// would silently benchmark a stale binary.
-fn cacheableImage(name: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, name, "pingora")) return "zoxy-bench/pingora-http:0.9";
-    return null;
-}
-
 /// Shell command asking the RUNNING container its version (what answered, not
 /// what compose requested). `grep -m1 .`, the first NON-EMPTY line: haproxy
 /// appends a blurb, and envoy (1.40) prints a blank line before its version,
@@ -291,6 +279,33 @@ fn versionProbe(arena: Allocator, fleet: Fleet, name: []const u8) ![]const u8 {
         return std.fmt.allocPrint(arena, "{s} 2>/dev/null", .{try fleet.native(arena, try std.fmt.allocPrint(arena, "image {s}", .{name}))});
     }
     return std.fmt.allocPrint(arena, "docker inspect -f '{{{{.Config.Image}}}}' {s} 2>/dev/null", .{name});
+}
+
+/// The note for an image built for a newer CPU than the generic x86-64 the
+/// stock images target: `native` (this host's CPU; local builds) or
+/// x86-64-v3 (AVX2; the cloud's zoxy and pingora, built on the CI runner).
+/// Null for a generic build.
+fn simdNote(arena: Allocator, info: []const u8) ?error{OutOfMemory}![]const u8 {
+    const native = std.mem.indexOf(u8, info, "cpu=native") != null;
+    const v3 = std.mem.indexOf(u8, info, "x86-64-v3") != null or std.mem.indexOf(u8, info, "x86_64_v3") != null;
+    if (!native and !v3 and std.mem.indexOf(u8, info, "SIMD") == null) return null;
+    return std.fmt.allocPrint(arena, "compiled for {s} ({s}); stock images in this comparison are generic x86-64 builds", .{
+        if (native) "this host's CPU with SIMD" else "x86-64-v3 (AVX2)",
+        info,
+    });
+}
+
+test "a build for a newer CPU than stock images says so, whichever it is" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const ping = (try simdNote(arena, "release target-cpu=x86-64-v3").?);
+    try std.testing.expect(std.mem.indexOf(u8, ping, "x86-64-v3 (AVX2)") != null);
+    const zoxy = (try simdNote(arena, "release-parity ReleaseSafe x86_64-linux-musl cpu=x86_64_v3 (SIMD)").?);
+    try std.testing.expect(std.mem.indexOf(u8, zoxy, "x86-64-v3 (AVX2)") != null);
+    const local = (try simdNote(arena, "release target-cpu=native").?);
+    try std.testing.expect(std.mem.indexOf(u8, local, "this host's CPU") != null);
+    try std.testing.expect(simdNote(arena, "release target-cpu=x86-64") == null);
 }
 
 /// Counters for work zoxy skipped that the other proxies did. Read in ONE
@@ -409,7 +424,7 @@ fn counterValue(text: []const u8) ?u64 {
 /// freshness check unchecked (proxies/zoxy/Dockerfile reads the same endpoint,
 /// after CI run 45022445107 failed on it). A full commit sha is its own answer;
 /// an abbreviated one is advertised nowhere, so it reads as unknown.
-fn resolveRef(
+pub fn resolveRef(
     gpa: Allocator,
     arena: Allocator,
     io: Io,
@@ -502,7 +517,7 @@ pub fn zoxyOverride(ref: []const u8) ?ZoxySource {
 /// Resolve `profile.zoxy_ref` into a `ZoxySource`; null if `release` could not
 /// be resolved. Never falls back to a source build: that is a different binary.
 /// The tag comes from the `releases/latest` redirect (no jq on the fleet).
-fn resolveZoxySource(
+pub fn resolveZoxySource(
     gpa: Allocator,
     arena: Allocator,
     io: Io,
@@ -530,7 +545,8 @@ fn resolveZoxySource(
 
 /// Run-scoped pin of the resolved release tag, so a release published mid-run
 /// cannot split one run across two zoxy versions. The first profile writes it
-/// next to the run's results; later profiles read it back.
+/// next to the run's results; later profiles read it back. Local runs only: a
+/// cloud run's zoxy is resolved once, on the runner (images.zig manifest).
 const zoxy_pin_name = "zoxy-release.pin";
 
 fn zoxyPinPath(arena: Allocator, out_dir: []const u8) ?[]const u8 {
@@ -711,219 +727,78 @@ fn runServed(gpa: Allocator, arena: Allocator, io: Io, opts: Options) !Result {
         if (opts.fleet.isLocal()) break;
     }
 
-    // --- build every proxy BEFORE any measurement, so compiles don't steal the
-    // SUT's CPU. A build failure marks only that proxy.
+    // --- every proxy's image, BEFORE any measurement, so compiles don't steal
+    // the SUT's CPU. A failure marks only that proxy (name -> why).
     //
-    // zoxy's source is resolved first, and only when zoxy is in tonight's set.
-    const wants_zoxy = for (opts.proxies) |name| {
-        if (std.mem.eql(u8, name, "zoxy")) break true;
-    } else false;
-    const zoxy_src = if (wants_zoxy) blk: {
-        // A test run's own zoxy wins over everything: it is the point of the run.
-        if (opts.zoxy_ref.len > 0) break :blk zoxyOverride(opts.zoxy_ref);
-        // A tag pinned by an earlier profile of this run wins; see `zoxy_pin_name`.
-        if (readZoxyPin(arena, io, opts.out_dir)) |tag| {
-            redact.log("bench: [zoxy] release pinned by this run: {s}", .{tag});
-            break :blk ZoxySource{ .flavour = "release", .ref = tag, .cpu = "x86_64_v3" };
+    // Locally compose builds them into this machine's docker. In the cloud the
+    // runner built and exported them before the fleet existed (`bench
+    // images`, images.zig): its manifest says which built, and from which
+    // zoxy, and the proxy host only unpacks them; it has no docker.
+    var build_failed: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var zoxy_src: ?ZoxySource = null;
+    var zoxy_ref_sha: ?[]const u8 = null;
+    if (opts.fleet.isLocal()) {
+        // zoxy's source is resolved first, and only when zoxy is in tonight's set.
+        const wants_zoxy = for (opts.proxies) |name| {
+            if (std.mem.eql(u8, name, "zoxy")) break true;
+        } else false;
+        zoxy_src = if (wants_zoxy) blk: {
+            // A test run's own zoxy wins over everything: it is the point of the run.
+            if (opts.zoxy_ref.len > 0) break :blk zoxyOverride(opts.zoxy_ref);
+            // A tag pinned by an earlier profile of this run wins; see `zoxy_pin_name`.
+            if (readZoxyPin(arena, io, opts.out_dir)) |tag| {
+                redact.log("bench: [zoxy] release pinned by this run: {s}", .{tag});
+                break :blk ZoxySource{ .flavour = "release", .ref = tag, .cpu = "x86_64_v3" };
+            }
+            const src = resolveZoxySource(gpa, arena, io, opts.fleet, deadline.inspect);
+            if (src) |sv| {
+                if (std.mem.eql(u8, sv.flavour, "release")) writeZoxyPin(io, opts.out_dir, sv.ref);
+            }
+            break :blk src;
+        } else null;
+        if (wants_zoxy) {
+            if (zoxy_src) |z| {
+                redact.log("bench: [zoxy] {s} build at {s} (cpu {s})", .{ z.flavour, z.ref, z.cpu });
+                // Resolved BEFORE the build, so a legitimate mid-run push isn't
+                // mistaken for a stale build.
+                zoxy_ref_sha = resolveRef(gpa, arena, io, opts.fleet, z.ref, deadline.inspect);
+                if (zoxy_ref_sha) |sha| {
+                    redact.log("bench: [zoxy] ref {s} -> {s}", .{ z.ref, sha });
+                } else {
+                    redact.log("bench: [zoxy] could not resolve ref {s}; freshness unchecked", .{z.ref});
+                }
+            } else if (opts.zoxy_ref.len > 0) {
+                redact.log("bench: [zoxy] BENCH_ZOXY_REF '{s}' is not a commit or tag an image can be tagged with — zoxy cannot build", .{opts.zoxy_ref});
+            } else {
+                redact.log("bench: [zoxy] could not resolve the latest release — zoxy cannot build", .{});
+            }
         }
-        const src = resolveZoxySource(gpa, arena, io, opts.fleet, deadline.inspect);
-        if (src) |s| {
-            if (std.mem.eql(u8, s.flavour, "release")) writeZoxyPin(io, opts.out_dir, s.ref);
-        }
-        break :blk src;
-    } else null;
-    if (wants_zoxy) {
-        if (zoxy_src) |z| {
-            redact.log("bench: [zoxy] {s} build at {s} (cpu {s})", .{ z.flavour, z.ref, z.cpu });
-        } else if (opts.zoxy_ref.len > 0) {
-            redact.log("bench: [zoxy] BENCH_ZOXY_REF '{s}' is not a commit or tag an image can be tagged with — zoxy cannot build", .{opts.zoxy_ref});
-        } else {
-            redact.log("bench: [zoxy] could not resolve the latest release — zoxy cannot build", .{});
-        }
-    }
-
-    // Docker builds and pulls; in the cloud it runs only for this phase and
-    // is stopped (with its netfilter tables) before anything is measured.
-    if (!opts.fleet.isLocal()) {
-        _ = remote.check(gpa, arena, io, opts.fleet.proxyHost(), "docker on", try opts.fleet.native(arena, "docker on"), deadline.start) catch |e| {
-            redact.log("bench: docker would not start on the proxy host: {s}", .{@errorName(e)});
-            return abortAll(arena, &records, &flush, opts.proxies, .build, "docker would not start on the proxy host, so nothing could be built");
+        var failed: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+        try images.buildProxies(gpa, arena, io, .{
+            .host = opts.fleet.proxyHost(),
+            .dir = opts.fleet.remote_dir,
+            .compose_cmd = opts.fleet.composeCmd(),
+            .proxies = opts.proxies,
+            .zoxy = zoxy_src,
+        }, &failed);
+        var it = failed.iterator();
+        while (it.next()) |e| try build_failed.put(arena, e.key_ptr.*, e.value_ptr.*);
+    } else {
+        const manifest = images.Manifest.read(arena, io, images.manifest_path) catch |e| {
+            redact.log("bench: no image manifest at {s}: {s}", .{ images.manifest_path, @errorName(e) });
+            return abortAll(arena, &records, &flush, opts.proxies, .build, "no images were shipped to the fleet (roots/manifest.json is missing; `bench images` runs on the CI runner)");
         };
-    }
-
-    // The Zig toolchain zoxy's Dockerfile builds `FROM`, cached in Object Storage
-    // to keep ziglang.org off the critical path (run #21). Only needed for a
-    // source build: BuildKit skips unreached stages.
-    for (opts.proxies) |name| {
-        if (!std.mem.eql(u8, name, "zoxy")) continue;
-        if (zoxy_src == null or !zoxy_src.?.isSource()) break;
-        redact.log("bench: [zig] toolchain", .{});
-        const hit = remote.check(
-            gpa,
-            arena,
-            io,
-            opts.fleet.proxyHost(),
-            "cache restore zig",
-            try std.fmt.allocPrint(
-                arena,
-                "bench-image-cache restore zig {s} && echo HIT || true",
-                .{zig_toolchain_tag},
-            ),
-            deadline.inspect,
-        ) catch null;
-        const have = if (hit) |h| std.mem.indexOf(u8, h.stdout, "HIT") != null else false;
-        if (!have) {
-            _ = remote.check(
-                gpa,
-                arena,
-                io,
-                opts.fleet.proxyHost(),
-                "build zig toolchain",
-                try std.fmt.allocPrint(arena, "cd {s} && docker build -t {s} proxies/zig", .{
-                    opts.fleet.remote_dir, zig_toolchain_tag,
-                }),
-                deadline.build,
-            ) catch {
-                // zoxy's build will fail loudly on the missing FROM; every other
-                // proxy is unaffected.
-                redact.log("bench: [zig] toolchain build failed — zoxy cannot build", .{});
-                break;
-            };
-            _ = remote.check(
-                gpa,
-                arena,
-                io,
-                opts.fleet.proxyHost(),
-                "cache save zig",
-                try std.fmt.allocPrint(arena, "bench-image-cache save zig {s}", .{zig_toolchain_tag}),
-                deadline.build,
-            ) catch {};
+        if (manifest.zoxy) |z| {
+            zoxy_src = z.source();
+            zoxy_ref_sha = z.ref_sha;
+            redact.log("bench: [zoxy] {s} build at {s} (cpu {s}), built on the runner", .{ z.flavour, z.ref, z.cpu });
         }
-        redact.log("bench: [zig] toolchain {s}", .{if (have) "restored from cache" else "built"});
-        break;
-    }
-
-    // Resolved BEFORE the build, so a legitimate mid-run push isn't mistaken
-    // for a stale build.
-    const zoxy_ref_sha: ?[]const u8 = blk: {
-        for (opts.proxies) |name| {
-            if (std.mem.eql(u8, name, "zoxy")) break;
-        } else break :blk null;
-
-        const z = zoxy_src orelse break :blk null;
-        const sha = resolveRef(gpa, arena, io, opts.fleet, z.ref, deadline.inspect);
-        if (sha) |s| {
-            redact.log("bench: [zoxy] ref {s} -> {s}", .{ z.ref, s });
-        } else {
-            redact.log("bench: [zoxy] could not resolve ref {s}; freshness unchecked", .{z.ref});
+        for (manifest.failed) |f| {
+            try build_failed.put(arena, f.name, f.reason);
+            redact.log("bench: [{s}] no image: {s}", .{ f.name, f.reason });
         }
-        break :blk sha;
-    };
-
-    var build_failed: std.StringHashMapUnmanaged(void) = .empty;
-    for (opts.proxies) |name| {
-        // No resolved source: recorded as a build failure so it reads as one.
-        if (std.mem.eql(u8, name, "zoxy") and zoxy_src == null) {
-            try build_failed.put(arena, name, {});
-            redact.log("bench: [zoxy] BUILD SKIPPED — no resolved source", .{});
-            continue;
-        }
-        redact.log("bench: [{s}] building", .{name});
-        const t0 = Io.Timestamp.now(io, .awake);
-
-        // A cache hit skips the build (see `cacheableImage`). `|| true`: a miss
-        // is normal, not a failure; the HIT marker decides.
-        const restored = if (cacheableImage(name)) |tag|
-            remote.check(
-                gpa,
-                arena,
-                io,
-                opts.fleet.proxyHost(),
-                try std.fmt.allocPrint(arena, "cache restore {s}", .{name}),
-                try std.fmt.allocPrint(
-                    arena,
-                    "bench-image-cache restore {s} {s} && echo HIT || true",
-                    .{ name, tag },
-                ),
-                deadline.inspect,
-            ) catch null
-        else
-            null;
-        const cache_hit = if (restored) |r|
-            std.mem.indexOf(u8, r.stdout, "HIT") != null
-        else
-            false;
-
-        if (!cache_hit) {
-            const cmd = try std.fmt.allocPrint(arena, "cd {s} && {s} {s} --profile {s} build {s}", .{
-                opts.fleet.remote_dir,
-                envPrefix(arena, p, opts.fleet, zoxy_src, null) catch "",
-                opts.fleet.composeCmd(),
-                name,
-                name,
-            });
-            // Retried: builds hit the network, and one transient failure would
-            // cost the night (run 30749146321). Not counted in `deadline.turn`:
-            // no watchdog covers the build phase.
-            var attempt: u32 = 1;
-            while (true) : (attempt += 1) {
-                if (remote.check(
-                    gpa,
-                    arena,
-                    io,
-                    opts.fleet.proxyHost(),
-                    try std.fmt.allocPrint(arena, "build {s}", .{name}),
-                    cmd,
-                    deadline.build,
-                )) |_| {
-                    break;
-                } else |_| {
-                    if (attempt >= deadline.build_attempts) {
-                        try build_failed.put(arena, name, {});
-                        break;
-                    }
-                    redact.log("bench: [{s}] build attempt {d}/{d} failed, retrying", .{
-                        name, attempt, deadline.build_attempts,
-                    });
-                    io.sleep(.fromNanoseconds(deadline.build_retry_backoff), .awake) catch {};
-                }
-            }
-
-            // Populate the cache only from a build that succeeded.
-            if (!build_failed.contains(name)) {
-                if (cacheableImage(name)) |tag| {
-                    _ = remote.check(
-                        gpa,
-                        arena,
-                        io,
-                        opts.fleet.proxyHost(),
-                        try std.fmt.allocPrint(arena, "cache save {s}", .{name}),
-                        try std.fmt.allocPrint(arena, "bench-image-cache save {s} {s}", .{ name, tag }),
-                        deadline.build,
-                    ) catch {};
-                }
-            }
-        }
-
-        const secs = @as(f64, @floatFromInt(
-            t0.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds,
-        )) / std.time.ns_per_s;
-        // Say which, so a failed build never reads as "built" (run #21).
-        if (build_failed.contains(name)) {
-            redact.log("bench: [{s}] BUILD FAILED after {d:.0}s", .{ name, secs });
-        } else {
-            redact.log("bench: [{s}] {s} in {d:.0}s", .{
-                name,
-                if (cache_hit) "restored from cache" else "built",
-                secs,
-            });
-        }
-    }
-
-    // --- cloud: export every built image into a root for its unit, then
-    // stop docker. An image that cannot be exported fails like a build.
-    var prepare_failed: std.StringHashMapUnmanaged(void) = .empty;
-    if (!opts.fleet.isLocal()) {
+        // Unpack each image into a root for its unit. A no-op on later
+        // profiles: the same image is already there.
         for (opts.proxies) |name| {
             if (build_failed.contains(name)) continue;
             const args = try std.fmt.allocPrint(arena, "prepare {s} {s}", .{
@@ -932,33 +807,26 @@ fn runServed(gpa: Allocator, arena: Allocator, io: Io, opts: Options) !Result {
             });
             _ = remote.check(gpa, arena, io, opts.fleet.proxyHost(), try std.fmt.allocPrint(arena, "prepare {s}", .{name}), try opts.fleet.native(arena, args), deadline.build) catch |e| {
                 redact.log("bench: [{s}] PREPARE FAILED: {s}", .{ name, @errorName(e) });
-                try prepare_failed.put(arena, name, {});
+                try build_failed.put(arena, name, "its image could not be unpacked for its systemd unit (bench native prepare)");
             };
         }
-        _ = remote.check(gpa, arena, io, opts.fleet.proxyHost(), "docker off", try opts.fleet.native(arena, "docker off"), deadline.teardown) catch |e| {
-            redact.log("bench: docker would not stop on the proxy host: {s}", .{@errorName(e)});
-            return abortAll(arena, &records, &flush, opts.proxies, .start, "docker could not be stopped on the proxy host, and its daemon would share the measured host");
-        };
     }
 
     // --- the CPU/memory exporter. Explicit startup, with retries before any
     // measurement, once the build phase is over (in the cloud `isolate`
-    // confines the host's services, builds included, to the spare cores). A
+    // confines the host's services to the spare cores). A
     // failed exporter must not spend each turn warming/polling an absent
     // endpoint. Missing samples still mark the records `degraded`.
     const cadvisor_addr = try startCadvisor(gpa, arena, io, opts.fleet);
 
     // --- the measurement loop.
     for (opts.proxies, 0..) |name, proxy_idx| {
-        if (build_failed.contains(name) or prepare_failed.contains(name)) {
+        if (build_failed.get(name)) |why| {
             try records.append(arena, .{
                 .name = name,
                 .status = .failed,
                 .stage = .build,
-                .err = if (build_failed.contains(name))
-                    "image build failed"
-                else
-                    "the built image could not be exported for its systemd unit (bench native prepare)",
+                .err = why,
             });
             try flush.write();
             continue;
@@ -1216,17 +1084,9 @@ fn runOne(
             const info = std.mem.trim(u8, res.stdout, " \n\r\t");
             if (info.len > 0) {
                 build_info = info;
-                // Built here for the host CPU; stock images are generic x86-64.
-                // The asymmetry must travel with the numbers.
-                if (std.mem.indexOf(u8, info, "cpu=native") != null or
-                    std.mem.indexOf(u8, info, "SIMD") != null)
-                {
-                    try notes.append(arena, try std.fmt.allocPrint(
-                        arena,
-                        "compiled for this host's CPU with SIMD ({s}); stock images in this comparison are generic x86-64 builds",
-                        .{info},
-                    ));
-                }
+                // Built for a newer CPU than stock images, which are generic
+                // x86-64. The asymmetry must travel with the numbers.
+                if (simdNote(arena, info)) |note| try notes.append(arena, try note);
                 // The opposite asymmetry: zoxy ships ReleaseSafe (upstream
                 // 1573c16), and that cost lands in its throughput.
                 if (std.mem.indexOf(u8, info, "ReleaseSafe") != null) {

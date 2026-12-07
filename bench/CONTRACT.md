@@ -63,6 +63,12 @@ provider block, NOT a `gce-http-token` metadata key.
 ```
 s3://$BENCH_BUCKET/runs/<runid>/
   payload.tar          uploaded by the runner BEFORE apply; bench + compose + proxy configs
+                       + roots/: every service's image, built or pulled and exported on
+                       the runner (`bench images`), and the merged compose spec. The
+                       fleet has no docker; `bench native prepare` unpacks from here.
+                       roots/manifest.json names tonight's zoxy (flavour, ref, cpu, and
+                       ref_sha resolved before its build) and every proxy that has no
+                       image, with why; the suite records those as build failures.
                        (`bench suite` also WRITES into the unpacked copy: proxies/tls/
                        holds the run's own self-signed ECDSA P-256 cert, generated on the
                        proxy host before any proxy starts and mounted into every
