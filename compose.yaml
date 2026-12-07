@@ -9,8 +9,9 @@
 #
 # Local:  docker compose --profile backend --profile haproxy up -d
 # Cloud:  + compose.cloud.yaml (host networking, cpuset, peer IPs), run without
-#         docker: `bench native` starts each service as a systemd unit from
-#         its image (bench/src/native.zig), and serves CPU/memory itself.
+#         docker: the CI runner builds and exports the images (`bench
+#         images`), and `bench native` starts each service as a systemd unit
+#         from its image (bench/src/native.zig), and serves CPU/memory itself.
 # The resource limits here are the fairness mechanism.
 
 # Every proxy: 1 CPU, every thread knob hardcoded to 1 (zoxy: ZOXY_WORKERS=1).
@@ -322,6 +323,7 @@ services:
     build:
       context: ./proxies/pingora
       args:
+        # The cloud overlay builds x86-64-v3 (on the CI runner, not the fleet).
         PINGORA_TARGET_CPU: ${PINGORA_TARGET_CPU:-native}
     image: zoxy-bench/pingora-http:0.9
     container_name: pingora

@@ -160,6 +160,71 @@ jobs:
           echo "runid=$runid" >> "$GITHUB_OUTPUT"
           echo "run id: $runid"
 
+      # --------------------------------------------------------------- build --
+
+      - name: Build bench (static x86_64-linux-musl)
+        working-directory: bench
+        # -Dcpu: `bench` embeds zrk, and a named target alone is baseline.
+        # Not `native`: it runs on the loadgen VM. See the Makefile for v3.
+        run: zig build -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3 -Doptimize=ReleaseFast
+
+      - name: Stage the binary
+        run: |
+          set -euo pipefail
+          install -D -m 0755 bench/zig-out/bin/bench "$BENCH"
+          file "$BENCH" || true
+
+      # -------------------------------------------------------------- images --
+
+      # The fleet has no container engine: every image is built (or pulled)
+      # here and exported into roots/, which ships in the payload
+      # (bench/src/images.zig). Only what is a pure function of this repo is
+      # cached: pingora (~8 min to build) and the Zig toolchain zoxy's source
+      # builds start FROM. zoxy itself tracks a moving ref and never is.
+      - name: Restore the pingora image
+        id: pingora-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/bench-images/pingora.tar
+          key: bench-image-pingora-${{ hashFiles('proxies/pingora/**', 'compose.yaml', 'compose.cloud.yaml') }}
+
+      - name: Restore the Zig toolchain image
+        id: zig-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/bench-images/zig.tar
+          key: bench-image-zig-${{ hashFiles('proxies/zig/**') }}
+
+      # Before the token is minted: builds take minutes, the token ~1h. A proxy
+      # that fails to build is in roots/manifest.json and fails alone on the
+      # fleet; only an origin that does not export fails the step.
+      - name: Build and export the fleet's images
+        run: |
+          set -euo pipefail
+          "$BENCH" images --out roots --cache ~/.cache/bench-images
+          cat roots/manifest.json
+          du -sh roots/images/* || true
+
+      # Saved only from a build: a restored image is already cached. A build
+      # that failed leaves no file, and nothing to save.
+      - name: Save the pingora image
+        if: ${{ steps.pingora-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/bench-images/pingora.tar
+          key: bench-image-pingora-${{ hashFiles('proxies/pingora/**', 'compose.yaml', 'compose.cloud.yaml') }}
+        continue-on-error: true
+
+      - name: Save the Zig toolchain image
+        if: ${{ steps.zig-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/bench-images/zig.tar
+          key: bench-image-zig-${{ hashFiles('proxies/zig/**') }}
+        continue-on-error: true
+
+      # --------------------------------------------------------------- token --
+
       # No static cloud key exists: trust is the federated credential bound to
       # `repo:zoxy-io/benchmark:ref:refs/heads/main` (docs/SETUP.md).
       - name: Exchange the GitHub OIDC token for a Yandex IAM token
@@ -176,20 +241,6 @@ jobs:
           # Mask again rather than rely on the action.
           echo "::add-mask::$TOKEN"
           echo "YC_TOKEN=$TOKEN" >> "$GITHUB_ENV"
-
-      # --------------------------------------------------------------- build --
-
-      - name: Build bench (static x86_64-linux-musl)
-        working-directory: bench
-        # -Dcpu: `bench` embeds zrk, and a named target alone is baseline.
-        # Not `native`: it runs on the loadgen VM. See the Makefile for v3.
-        run: zig build -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3 -Doptimize=ReleaseFast
-
-      - name: Stage the binary
-        run: |
-          set -euo pipefail
-          install -D -m 0755 bench/zig-out/bin/bench "$BENCH"
-          file "$BENCH" || true
 
       # ---------------------------------------------------------- pre-flight --
 
@@ -208,19 +259,20 @@ jobs:
           set -euo pipefail
           rm -rf payload && mkdir -p payload
 
-          # Layout extracted into ~/bench on the loadgen.
+          # Layout extracted into ~/bench on every host. roots/ holds the
+          # images (already gzipped): `bench native prepare` unpacks them.
           install -m 0755 "$BENCH" payload/bench
           cp compose.yaml compose.cloud.yaml payload/
-          cp -a proxies backend payload/
+          cp -a proxies backend roots payload/
 
           tar -cf payload.tar -C payload .
           echo "payload.tar: $(stat -c %s payload.tar) bytes"
 
-          # Object Storage accepts the IAM token directly.
+          # Object Storage accepts the IAM token directly. -T streams the
+          # file (PUT) rather than reading it into memory.
           curl -fsS --retry 3 --retry-connrefused \
-            -X PUT \
             -H "Authorization: Bearer $YC_TOKEN" \
-            --data-binary @payload.tar \
+            -T payload.tar \
             "https://storage.yandexcloud.net/$BENCH_BUCKET/runs/$RUNID/payload.tar" \
             -o /dev/null
 

@@ -1,15 +1,17 @@
 # Six Ubuntu 24.04 hosts (loadgen, proxy, four backends) in one zone and subnet,
 # with no public addresses. CI creates the fleet, the loadgen runs the suite and
 # ships results via Object Storage, CI destroys it. `bench sweep` cleans up
-# orphans of cancelled runs by the bench=nightly label. No custom images:
-# cloud-init installs pinned docker (to build and export images; the services
-# run as systemd units, bench/src/native.zig) and unpacks payload.tar.
+# orphans of cancelled runs by the bench=nightly label. No custom images and no
+# container engine: cloud-init unpacks payload.tar, whose roots/ holds every
+# service's image as the CI runner built it, and the services run as systemd
+# units (bench/src/native.zig).
 
 resource "yandex_vpc_network" "bench" {
   name = "bench-${var.runid}"
 }
 
-# Outbound-only internet (apt, Docker Hub, GitHub, Object Storage).
+# Outbound-only internet (Object Storage; Ubuntu's mirrors for whatever the
+# image's cloud-init touches).
 # shared_egress_gateway takes no arguments.
 resource "yandex_vpc_gateway" "egress" {
   name = "bench-egress-${var.runid}"
@@ -51,7 +53,7 @@ resource "yandex_vpc_security_group" "bench" {
   }
   egress {
     protocol       = "ANY"
-    description    = "all egress via the NAT gateway (apt, docker hub, github, object storage)"
+    description    = "all egress via the NAT gateway (object storage, ubuntu mirrors)"
     v4_cidr_blocks = ["0.0.0.0/0"]
     from_port      = 0
     to_port        = 65535
@@ -167,7 +169,6 @@ resource "yandex_compute_instance" "host" {
     # absent from the peers' user-data.
     user-data = templatefile("${path.module}/cloud-init.yaml.tftpl", {
       role                 = each.key
-      docker_version       = var.docker_version
       ssh_public_key       = trimspace(tls_private_key.fleet.public_key_openssh)
       ssh_host_private_key = trimspace(tls_private_key.host.private_key_openssh)
       ssh_host_public_key  = trimspace(tls_private_key.host.public_key_openssh)

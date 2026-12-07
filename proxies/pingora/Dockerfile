@@ -9,9 +9,11 @@ RUN apt-get update \
 WORKDIR /src
 COPY Cargo.toml ./
 COPY src ./src
-# compose passes PINGORA_TARGET_CPU=native (how it ships); this default is for
-# bare `docker build`. Not CPU-matched with stock haproxy: recorded in
-# build-info -> profile.json. Part of the bench-image-cache key.
+# compose passes PINGORA_TARGET_CPU: native locally (how it ships), x86-64-v3
+# in the cloud (compose.cloud.yaml: built on the CI runner, whose CPU is not
+# the fleet's); this default is for bare `docker build`. Not CPU-matched with
+# stock haproxy: recorded in build-info -> profile.json. Part of the CI image
+# cache key (nightly.yml).
 ARG PINGORA_TARGET_CPU=x86-64
 # Recorded so the build target is checkable from run artifacts.
 RUN RUSTFLAGS="-C target-cpu=${PINGORA_TARGET_CPU}" cargo build --release \

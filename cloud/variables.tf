@@ -92,11 +92,6 @@ variable "platform_id" {
   default = "standard-v3" # keep every role on ONE platform
 }
 
-variable "docker_version" {
-  type    = string
-  default = "28.0" # apt version prefix pinned by cloud-init; same compose CLI everywhere
-}
-
 variable "disk_size" {
   type    = number
   default = 30
@@ -123,7 +118,7 @@ variable "image_id" {
 
 # Sizing: the proxy's unit gets 1 CPU on core 0 whatever the VM size; the
 # spare cores take everything else (`bench native isolate` confines the
-# host's services to them, the exporter included) and speed up `docker build`.
+# host's services to them, the exporter included) and unpack images faster.
 # CAVEAT: standard-v3 scales NIC bandwidth with vCPUs, and proxied traffic
 # crosses it twice (~1.8 Gbps at 21.6k rps of 10 KiB). If numbers rise after a
 # core change, they were NIC-limited.
