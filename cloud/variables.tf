@@ -121,8 +121,9 @@ variable "image_id" {
   EOT
 }
 
-# Sizing: the proxy container gets 1 CPU on cpuset 0 whatever the VM size;
-# spare cores keep OS/dockerd/cAdvisor off core 0 and speed up `docker build`.
+# Sizing: the proxy's unit gets 1 CPU on core 0 whatever the VM size; the
+# spare cores take everything else (`bench native isolate` confines the
+# host's services to them, the exporter included) and speed up `docker build`.
 # CAVEAT: standard-v3 scales NIC bandwidth with vCPUs, and proxied traffic
 # crosses it twice (~1.8 Gbps at 21.6k rps of 10 KiB). If numbers rise after a
 # core change, they were NIC-limited.

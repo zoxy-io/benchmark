@@ -3,11 +3,14 @@
 #   <proxy>     exactly one proxy-under-test (zoxy|haproxy|nginx|pingora|envoy)
 # Removed proxies live in git history, not here: unexercised configs rot (see
 # commands.zig parseProxies). The loadgen is not a service: `bench` runs on the
-# host (no seccomp vs io_uring) and drives this file over ssh. cadvisor is in
-# every profile; the driver polls its /metrics on :8081 for proxy CPU/memory.
+# host (no seccomp vs io_uring) and drives this file over ssh. Locally cadvisor
+# is in every profile; the driver polls its /metrics on :8081 for proxy
+# CPU/memory.
 #
 # Local:  docker compose --profile backend --profile haproxy up -d
-# Cloud:  + compose.cloud.yaml (host networking, cpuset, peer IPs).
+# Cloud:  + compose.cloud.yaml (host networking, cpuset, peer IPs), run without
+#         docker: `bench native` starts each service as a systemd unit from
+#         its image (bench/src/native.zig), and serves CPU/memory itself.
 # The resource limits here are the fairness mechanism.
 
 # Every proxy: 1 CPU, every thread knob hardcoded to 1 (zoxy: ZOXY_WORKERS=1).
@@ -65,7 +68,9 @@ x-proxy-common: &proxy-common
 
 # Healthcheck = a real request through the proxy to /10k, so `up --wait` waits
 # for serving, not merely running (a leftover container could answer instead).
-# It runs in the proxy's cgroup, so the timing must be identical for all five.
+# Under docker it runs in the proxy's cgroup, so the timing must be identical
+# for all five. In the cloud `bench native start` runs it from outside the
+# unit, only until the first pass (bench/src/native.zig).
 x-healthcheck-timing: &healthcheck-timing
   interval: 30s
   timeout: 2s
@@ -343,10 +348,10 @@ services:
     image: ghcr.io/google/cadvisor:0.55.1
     container_name: cadvisor
     profiles: [monitoring, backend, zoxy, haproxy, envoy, nginx, pingora]
-    # The proxy host's cAdvisor is the run's only source of container CPU and
-    # memory, and its name label catches an imposter on :8080. Needs the
-    # overlay2 graphdriver (see cloud/cloud-init.yaml.tftpl), else names are
-    # lost. Keep in sync with compose.cloud.yaml, which replaces command.
+    # Local runs only: the cloud reads the units' cgroups instead (`bench
+    # native exporter`). The proxy host's cAdvisor is a local run's only
+    # source of container CPU and memory, and its name label catches an
+    # imposter on :8080.
     command:
       - --disable_metrics=advtcp,cpu_topology,disk,diskIO,hugetlb,memory_numa,percpu,process,referenced_memory,resctrl,sched,tcp,udp
       # fixed 1s sampling; dynamic housekeeping backs off up to 60s

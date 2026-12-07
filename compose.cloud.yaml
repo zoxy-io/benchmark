@@ -1,8 +1,15 @@
-# Cloud overlay: docker compose -f compose.yaml -f compose.cloud.yaml ...
-#  1. network_mode: host, so no bridge NAT on the measured path.
-#  2. cpuset pinning for the proxy.
+# Cloud overlay. The cloud runs no container engine while it measures: `bench
+# native` (bench/src/native.zig) reads compose.yaml merged with this file
+# (`docker compose ... config`) and runs each service as a systemd unit from
+# its image's exported root. Keys it does not implement are refused, not
+# ignored, so whatever is written here is what runs.
+#  1. network_mode: host, required: a unit shares the host's network, so no
+#     bridge NAT on the measured path.
+#  2. cpuset pinning for the proxy (the unit's AllowedCPUs).
 #  3. extra_hosts maps backend0..3 to BACKEND0_IP..BACKEND3_IP (passed by
-#     `bench suite`). Each backend VM runs only its own backendN.
+#     `bench suite`) in the unit's /etc/hosts. Each backend VM runs only its
+#     own backendN.
+# CPU/memory come from `bench native exporter` on :8081, not cAdvisor.
 
 x-host-net: &host-net
   network_mode: host
@@ -56,17 +63,4 @@ services:
     <<: *host-net
     cpuset: "0"
     extra_hosts: *backend-hosts
-
-  cadvisor:
-    <<: *host-net
-    # :8081, clear of the proxy's :8080. This replaces the whole command: keep
-    # the flags identical to compose.yaml.
-    command:
-      - --port=8081
-      - --disable_metrics=advtcp,cpu_topology,disk,diskIO,hugetlb,memory_numa,percpu,process,referenced_memory,resctrl,sched,tcp,udp
-      - --housekeeping_interval=1s
-      - --allow_dynamic_housekeeping=false
-    environment:
-      # the image HEALTHCHECK defaults to :8080; `up --wait` would abort
-      CADVISOR_HEALTHCHECK_URL: http://localhost:8081/healthz
 

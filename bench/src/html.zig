@@ -192,7 +192,7 @@ pub fn render(
         .y_unit = "req/s",
         .xmax = crop,
     }, g.rps);
-    try card(arena, out, "Proxy CPU vs offered", "container cores sampled from cAdvisor at 1Hz, on the ramp's own clock", .{
+    try card(arena, out, "Proxy CPU vs offered", "the proxy's cgroup, cores sampled at 1Hz on the ramp's own clock", .{
         .id = "cpu",
         .yfmt = .si,
         .y_unit = "cores",

@@ -196,7 +196,7 @@ pub fn renderIndex(
     if (results_url.len > 0) {
         try out.print(
             "<br>Everything this run measured, in one archive: " ++
-                "<a href=\"{s}\">results.tar</a> — the per-window timeseries, the cAdvisor " ++
+                "<a href=\"{s}\">results.tar</a> — the per-window timeseries, the CPU/memory " ++
                 "samples, the percentile distributions and each proxy's error log. " ++
                 "Kept for 30 days after the run.",
             .{results_url},

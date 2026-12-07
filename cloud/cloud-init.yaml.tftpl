@@ -21,8 +21,10 @@ ssh_keys:
 ssh_genkeytypes: [ed25519]
 
 write_files:
-  # overlay2 graphdriver: under the containerd image store cAdvisor loses
-  # per-container metrics.
+  # Docker only builds, pulls and exports images here (`bench native`), and is
+  # stopped before anything is measured. The classic overlay2 store, which the
+  # build and image-cache steps run on (chosen for cAdvisor, which the cloud
+  # no longer runs).
   - path: /etc/docker/daemon.json
     content: |
       { "features": { "containerd-snapshotter": false } }
@@ -40,7 +42,7 @@ write_files:
       # on 18140). SO_REUSEADDR/SO_REUSEPORT do not help: the squatter is an
       # ordinary outbound socket that set neither. Reservation only removes
       # them from *automatic* allocation; an explicit bind still works.
-      #   8080-8081  local proxy port, cAdvisor
+      #   8080-8081  local proxy port, `bench native exporter`
       #   9000       backend
       #   9101,9902  zoxy and envoy admin
       #   18080-19199 suite.zig's per-turn plaintext and TLS pools, with room
@@ -72,7 +74,8 @@ write_files:
       ubuntu soft memlock unlimited
       ubuntu hard memlock unlimited
 
-  # needrestart restarts docker mid-run after package_update (killed run #15).
+  # needrestart restarts services mid-run after package_update (it restarted
+  # docker and killed run #15).
   # `l` = list only; the fleet is torn down after the run anyway.
   - path: /etc/needrestart/conf.d/99-bench.conf
     content: |
@@ -235,10 +238,11 @@ write_files:
       }
 
       # sshd is up long before docker and the payload. `cloud-init status
-      # --wait` exits 2 on mere warnings, so its status is ignored.
+      # --wait` exits 2 on mere warnings, so its status is ignored. Docker is
+      # installed but stopped (runcmd); `bench native` starts it to build.
       wait_peer() {
         for _ in $(seq 1 120); do
-          if peer "$1" 'cloud-init status --wait >/dev/null 2>&1; test -d ~/bench && docker info >/dev/null 2>&1'; then
+          if peer "$1" 'cloud-init status --wait >/dev/null 2>&1; test -x ~/bench/bench && command -v docker >/dev/null && command -v nft >/dev/null'; then
             return 0
           fi
           sleep 10
@@ -330,10 +334,9 @@ write_files:
     content: |
       [Unit]
       Description=zoxy-benchmark self-driving suite
-      # Wants, not Requires: Requires turns a docker restart into a SIGTERM
-      # the suite cannot report (run #15).
-      Wants=docker.service network-online.target
-      After=docker.service network-online.target
+      # No docker: it is stopped on every host while the suite measures.
+      Wants=network-online.target
+      After=network-online.target
 
       [Service]
       Type=oneshot
@@ -375,10 +378,17 @@ runcmd:
     COMPOSE_VERSION=$(apt-cache madison docker-compose-plugin | awk 'NR==1{print $3}');
     apt-get install -y docker-ce=$VERSION docker-ce-cli=$VERSION
     containerd.io=$CONTAINERD_VERSION docker-buildx-plugin=$BUILDX_VERSION
-    docker-compose-plugin=$COMPOSE_VERSION
+    docker-compose-plugin=$COMPOSE_VERSION nftables
   - apt-mark hold docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-  - systemctl enable --now docker
   - /usr/local/bin/bench-payload
+  # Installed for building, pulling and exporting images, never running while
+  # the suite measures: the services run as systemd units (`bench native`,
+  # bench/src/native.zig), which starts docker for a build phase and stops it
+  # after. Disabled so nothing brings it back at boot; `docker off` also
+  # removes the netfilter tables the install left, which would otherwise
+  # keep conntrack on every connection on the host.
+  - systemctl disable docker.socket docker.service containerd.service
+  - /home/ubuntu/bench/bench native docker off
   # One boot-ok object per role (ycs.Keys.bootOk), so a missing one names the
   # host that failed.
   - bench-os say boot-ok.${role} "${role} ready"

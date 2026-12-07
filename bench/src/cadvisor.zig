@@ -1,4 +1,7 @@
-//! Polls the proxy host's cAdvisor at 1Hz for the container under test.
+//! Polls the proxy host's cAdvisor at 1Hz for the container under test. In the
+//! cloud the endpoint is `bench native exporter` (native.zig), which serves
+//! the proxy unit's cgroup in cAdvisor's exposition format, so this reads
+//! both the same way.
 //!
 //! Records raw counters plus cAdvisor's own timestamp; rates are computed in
 //! the report (see `Sample.cadvisor_ms`). Also an identity witness: cAdvisor's
@@ -80,6 +83,16 @@ pub fn scrape(
     }) orelse return error.ScrapeTimedOut;
     if (!res.ok()) return error.ScrapeStatus;
 
+    ctx.obs.found = ctx.seen_expected > 0;
+    return ctx.obs;
+}
+
+/// What one exposition says about `proxy`: the same parse a scrape applies,
+/// for a body already in hand (native.zig's exporter is tested with it).
+pub fn observe(proxy: []const u8, exposition: []const u8) Observation {
+    var ctx: ScrapeCtx = .{ .proxy = proxy };
+    var lines = std.mem.splitScalar(u8, exposition, '\n');
+    while (lines.next()) |line| ScrapeCtx.onLine(&ctx, line);
     ctx.obs.found = ctx.seen_expected > 0;
     return ctx.obs;
 }

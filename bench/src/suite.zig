@@ -9,6 +9,7 @@ const net = std.Io.net;
 
 const artifact = @import("artifact.zig");
 const cadvisor = @import("cadvisor.zig");
+const native_rt = @import("native.zig");
 const profile = @import("profile.zig");
 const ramp = @import("ramp.zig");
 const redact = @import("redact.zig");
@@ -49,12 +50,28 @@ pub const Fleet = struct {
 
     /// Start only the origin services, not cAdvisor (also in the local
     /// `backend` profile): failed telemetry must not prevent the ramp. In
-    /// cloud each VM starts only its own backend, or four race for :9000.
+    /// cloud each VM starts only its own backend, or four race for :9000,
+    /// as a systemd unit (`bench native up`), which keeps a healthy one.
     pub fn backendUp(self: Fleet, arena: Allocator, i: usize) ![]const u8 {
         return if (self.isLocal())
-            "--profile backend up -d --wait backend0 backend1 backend2 backend3"
+            std.fmt.allocPrint(arena, "cd {s} && {s} --profile backend up -d --wait backend0 backend1 backend2 backend3", .{
+                self.remote_dir, self.composeCmd(),
+            })
         else
-            std.fmt.allocPrint(arena, "--profile backend{d} up -d --wait backend{d}", .{ i, i });
+            self.native(arena, try std.fmt.allocPrint(arena, "up backend{d}", .{i}));
+    }
+
+    /// A `bench native` verb on a fleet host: the cloud runs every service as
+    /// a systemd unit from its image's exported root, with docker stopped
+    /// (native.zig). Through sudo: it drives systemd and owns
+    /// /var/lib/bench/native.
+    pub fn native(self: Fleet, arena: Allocator, args: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(arena, "cd {s} && sudo ./bench native {s}", .{ self.remote_dir, args });
+    }
+
+    /// Where `bench native prepare` exported `service`'s image on its host.
+    pub fn nativeRoot(arena: Allocator, service: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(arena, "{s}/{s}/rootfs", .{ native_rt.state_root, service });
     }
 
     /// Locally the base compose file is the whole config; the cloud overlay
@@ -253,7 +270,9 @@ fn cacheableImage(name: []const u8) ?[]const u8 {
 /// appends a blurb, and envoy (1.40) prints a blank line before its version,
 /// which `head -1` kept as an empty version. `2>&1`: some print to stderr.
 /// Proxies with no version CLI report their image reference.
-fn versionProbe(arena: Allocator, name: []const u8) ![]const u8 {
+/// In the cloud the binary is asked inside its image's root (`bench native
+/// run`), the files the running unit executes.
+fn versionProbe(arena: Allocator, fleet: Fleet, name: []const u8) ![]const u8 {
     const asks_itself = [_]struct { proxy: []const u8, argv: []const u8 }{
         .{ .proxy = "haproxy", .argv = "haproxy -v" },
         .{ .proxy = "envoy", .argv = "envoy --version" },
@@ -261,8 +280,15 @@ fn versionProbe(arena: Allocator, name: []const u8) ![]const u8 {
     };
     for (asks_itself) |e| {
         if (std.mem.eql(u8, name, e.proxy)) {
+            if (!fleet.isLocal()) {
+                const probe = try fleet.native(arena, try std.fmt.allocPrint(arena, "run {s} {s}", .{ name, e.argv }));
+                return std.fmt.allocPrint(arena, "{s} 2>&1 | grep -m1 .", .{probe});
+            }
             return std.fmt.allocPrint(arena, "docker exec {s} {s} 2>&1 | grep -m1 .", .{ name, e.argv });
         }
+    }
+    if (!fleet.isLocal()) {
+        return std.fmt.allocPrint(arena, "{s} 2>/dev/null", .{try fleet.native(arena, try std.fmt.allocPrint(arena, "image {s}", .{name}))});
     }
     return std.fmt.allocPrint(arena, "docker inspect -f '{{{{.Config.Image}}}}' {s} 2>/dev/null", .{name});
 }
@@ -297,9 +323,18 @@ const ZoxyCounters = struct {
     shed_h3_streams: ?u64 = null,
 };
 
-/// Scrape zoxy's admin endpoint from inside the container via bash's /dev/tcp:
-/// the admin port isn't published and the image has no curl. Best-effort:
-/// nulls mean unread, not zero.
+/// zoxy's admin /metrics through bash's /dev/tcp: locally from inside the
+/// container (the admin port isn't published and the image has no curl), in
+/// the cloud from the host, whose loopback the unit shares.
+fn zoxyMetricsCmd(fleet: Fleet) []const u8 {
+    const get = "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9101 && " ++
+        "printf \"GET /metrics HTTP/1.1\\r\\nHost: admin\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && " ++
+        "cat <&3' 2>/dev/null";
+    return if (fleet.isLocal()) "docker exec zoxy " ++ get else get;
+}
+
+/// Scrape zoxy's admin endpoint (`zoxyMetricsCmd`). Best-effort: nulls mean
+/// unread, not zero.
 fn zoxyCounters(gpa: Allocator, arena: Allocator, io: Io, fleet: Fleet) ZoxyCounters {
     const res = remote.check(
         gpa,
@@ -309,9 +344,9 @@ fn zoxyCounters(gpa: Allocator, arena: Allocator, io: Io, fleet: Fleet) ZoxyCoun
         "zoxy counters",
         // `|| true`: grep exits 1 when neither counter is present, which is a
         // question answered ("no such metric"), not a transport failure.
-        "docker exec zoxy bash -c 'exec 3<>/dev/tcp/127.0.0.1/9101 && " ++
-            "printf \"GET /metrics HTTP/1.1\\r\\nHost: admin\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && " ++
-            "cat <&3' 2>/dev/null | grep -E 'access_log_dropped|shed_tls_engines|h2_shed_|h3_shed_' || true",
+        std.fmt.allocPrint(arena, "{s} | grep -E 'access_log_dropped|shed_tls_engines|h2_shed_|h3_shed_' || true", .{
+            zoxyMetricsCmd(fleet),
+        }) catch return .{},
         deadline.inspect,
     ) catch return .{};
 
@@ -648,11 +683,6 @@ fn runServed(gpa: Allocator, arena: Allocator, io: Io, opts: Options) !Result {
         redact.log("bench: could not prepare {s}: {s}", .{ tls_dir, @errorName(e) });
     };
 
-    // --- cAdvisor. Explicit startup, with retries before any measurement.
-    // A failed exporter must not spend each turn warming/polling an absent
-    // endpoint. Missing samples still mark the records `degraded`.
-    const cadvisor_addr = try startCadvisor(gpa, arena, io, opts.fleet);
-
     // --- the origin pool. All-or-nothing: a missing member fails nothing, it
     // silently routes a share of requests into a refused connection. Locally
     // the first iteration starts the whole pool.
@@ -663,11 +693,7 @@ fn runServed(gpa: Allocator, arena: Allocator, io: Io, opts: Options) !Result {
             io,
             opts.fleet.backendHost(i),
             try std.fmt.allocPrint(arena, "backend {d} up", .{i}),
-            try std.fmt.allocPrint(arena, "cd {s} && {s} {s}", .{
-                opts.fleet.remote_dir,
-                opts.fleet.composeCmd(),
-                try opts.fleet.backendUp(arena, i),
-            }),
+            try opts.fleet.backendUp(arena, i),
             deadline.backend_up,
         ) catch |e| {
             redact.log("bench: backend {d} never came up: {s}", .{ i, @errorName(e) });
@@ -714,6 +740,15 @@ fn runServed(gpa: Allocator, arena: Allocator, io: Io, opts: Options) !Result {
         } else {
             redact.log("bench: [zoxy] could not resolve the latest release — zoxy cannot build", .{});
         }
+    }
+
+    // Docker builds and pulls; in the cloud it runs only for this phase and
+    // is stopped (with its netfilter tables) before anything is measured.
+    if (!opts.fleet.isLocal()) {
+        _ = remote.check(gpa, arena, io, opts.fleet.proxyHost(), "docker on", try opts.fleet.native(arena, "docker on"), deadline.start) catch |e| {
+            redact.log("bench: docker would not start on the proxy host: {s}", .{@errorName(e)});
+            return abortAll(arena, &records, &flush, opts.proxies, .build, "docker would not start on the proxy host, so nothing could be built");
+        };
     }
 
     // The Zig toolchain zoxy's Dockerfile builds `FROM`, cached in Object Storage
@@ -885,14 +920,45 @@ fn runServed(gpa: Allocator, arena: Allocator, io: Io, opts: Options) !Result {
         }
     }
 
+    // --- cloud: export every built image into a root for its unit, then
+    // stop docker. An image that cannot be exported fails like a build.
+    var prepare_failed: std.StringHashMapUnmanaged(void) = .empty;
+    if (!opts.fleet.isLocal()) {
+        for (opts.proxies) |name| {
+            if (build_failed.contains(name)) continue;
+            const args = try std.fmt.allocPrint(arena, "prepare {s} {s}", .{
+                name,
+                envPrefix(arena, p, opts.fleet, zoxy_src, null) catch "",
+            });
+            _ = remote.check(gpa, arena, io, opts.fleet.proxyHost(), try std.fmt.allocPrint(arena, "prepare {s}", .{name}), try opts.fleet.native(arena, args), deadline.build) catch |e| {
+                redact.log("bench: [{s}] PREPARE FAILED: {s}", .{ name, @errorName(e) });
+                try prepare_failed.put(arena, name, {});
+            };
+        }
+        _ = remote.check(gpa, arena, io, opts.fleet.proxyHost(), "docker off", try opts.fleet.native(arena, "docker off"), deadline.teardown) catch |e| {
+            redact.log("bench: docker would not stop on the proxy host: {s}", .{@errorName(e)});
+            return abortAll(arena, &records, &flush, opts.proxies, .start, "docker could not be stopped on the proxy host, and its daemon would share the measured host");
+        };
+    }
+
+    // --- the CPU/memory exporter. Explicit startup, with retries before any
+    // measurement, once the build phase is over (in the cloud `isolate`
+    // confines the host's services, builds included, to the spare cores). A
+    // failed exporter must not spend each turn warming/polling an absent
+    // endpoint. Missing samples still mark the records `degraded`.
+    const cadvisor_addr = try startCadvisor(gpa, arena, io, opts.fleet);
+
     // --- the measurement loop.
     for (opts.proxies, 0..) |name, proxy_idx| {
-        if (build_failed.contains(name)) {
+        if (build_failed.contains(name) or prepare_failed.contains(name)) {
             try records.append(arena, .{
                 .name = name,
                 .status = .failed,
                 .stage = .build,
-                .err = "image build failed",
+                .err = if (build_failed.contains(name))
+                    "image build failed"
+                else
+                    "the built image could not be exported for its systemd unit (bench native prepare)",
             });
             try flush.write();
             continue;
@@ -960,6 +1026,23 @@ fn runServed(gpa: Allocator, arena: Allocator, io: Io, opts: Options) !Result {
     return .{ .records = try records.toOwnedSlice(arena) };
 }
 
+/// Record every proxy as skipped for one reason, flush, and end the profile.
+fn abortAll(
+    arena: Allocator,
+    records: *std.ArrayList(artifact.ProxyRecord),
+    flush: *Flusher,
+    proxies: []const []const u8,
+    stage: artifact.Stage,
+    why: []const u8,
+) !Result {
+    records.clearRetainingCapacity();
+    for (proxies) |name| {
+        try records.append(arena, .{ .name = name, .status = .skipped, .stage = stage, .err = why });
+    }
+    try flush.write();
+    return .{ .records = try records.toOwnedSlice(arena), .aborted = true };
+}
+
 /// Move to `next` and log it; these lines are the only live view of an
 /// unattended run.
 fn enter(stage: *artifact.Stage, next: artifact.Stage, name: []const u8) void {
@@ -967,26 +1050,34 @@ fn enter(stage: *artifact.Stage, next: artifact.Stage, name: []const u8) void {
     redact.log("bench: [{s}] {s}", .{ name, next.str() });
 }
 
-/// `up --wait <proxy>` starts only that service, not the exporter. Retry
-/// transient registry/healthcheck failures (#311) outside the timed turns.
+/// The CPU/memory exporter on the proxy host, :8081. Locally cAdvisor
+/// (`up --wait <proxy>` starts only that service, not the exporter); in the
+/// cloud `bench native exporter-up`, which reads the units' cgroups, after
+/// `isolate` keeps the host's own services (and the exporter) off the
+/// proxy's core. Retry transient failures (#311) outside the timed turns.
 /// A null address disables both discovery and ramp scraping for this profile.
 fn startCadvisor(gpa: Allocator, arena: Allocator, io: Io, fleet: Fleet) !?net.IpAddress {
     const addr = try net.IpAddress.parse(fleet.proxy_ip, 8081);
-    const cmd = try std.fmt.allocPrint(arena, "cd {s} && {s} --profile monitoring up -d --wait cadvisor", .{
-        fleet.remote_dir, fleet.composeCmd(),
-    });
+    const cmd = if (fleet.isLocal())
+        try std.fmt.allocPrint(arena, "cd {s} && {s} --profile monitoring up -d --wait cadvisor", .{
+            fleet.remote_dir, fleet.composeCmd(),
+        })
+    else
+        try std.fmt.allocPrint(arena, "{s} && sudo ./bench native exporter-up --port 8081", .{
+            try fleet.native(arena, "isolate"),
+        });
     for (0..deadline.start_attempts) |attempt| {
         if (remote.check(gpa, arena, io, fleet.proxyHost(), "cadvisor up", cmd, deadline.start)) |_| {
             return addr;
         } else |e| {
             if (attempt + 1 == deadline.start_attempts) {
                 redact.log(
-                    "bench: cAdvisor did not start after {d} attempts ({s}); skipping CPU/memory scraping for this profile",
+                    "bench: the CPU/memory exporter did not start after {d} attempts ({s}); skipping CPU/memory scraping for this profile",
                     .{ deadline.start_attempts, @errorName(e) },
                 );
                 return null;
             }
-            redact.log("bench: cAdvisor start attempt {d}/{d} failed, retrying", .{ attempt + 1, deadline.start_attempts });
+            redact.log("bench: exporter start attempt {d}/{d} failed, retrying", .{ attempt + 1, deadline.start_attempts });
             io.sleep(.fromNanoseconds(deadline.start_retry_backoff), .awake) catch {};
         }
     }
@@ -1053,13 +1144,20 @@ fn runOne(
 
         enter(stage, .start, name);
         const start_label = try std.fmt.allocPrint(arena, "start {s}", .{name});
-        const start_cmd = try std.fmt.allocPrint(arena, "cd {s} && {s} {s} --profile {s} up -d --wait {s}", .{
-            opts.fleet.remote_dir,
-            try envPrefix(arena, p, opts.fleet, zoxy_src, ports),
-            opts.fleet.composeCmd(),
-            name,
-            name,
-        });
+        const start_cmd = if (opts.fleet.isLocal())
+            try std.fmt.allocPrint(arena, "cd {s} && {s} {s} --profile {s} up -d --wait {s}", .{
+                opts.fleet.remote_dir,
+                try envPrefix(arena, p, opts.fleet, zoxy_src, ports),
+                opts.fleet.composeCmd(),
+                name,
+                name,
+            })
+        else
+            // Waits on the service's compose healthcheck, as `up --wait` does.
+            try opts.fleet.native(arena, try std.fmt.allocPrint(arena, "start {s} {s}", .{
+                name,
+                try envPrefix(arena, p, opts.fleet, zoxy_src, ports),
+            }));
 
         var start_attempt: u32 = 1;
         while (true) : (start_attempt += 1) {
@@ -1103,11 +1201,16 @@ fn runOne(
             io,
             opts.fleet.proxyHost(),
             "build info",
-            try std.fmt.allocPrint(
-                arena,
-                "docker exec {s} cat /etc/{s}/build-info 2>/dev/null || true",
-                .{ name, name },
-            ),
+            if (opts.fleet.isLocal())
+                try std.fmt.allocPrint(
+                    arena,
+                    "docker exec {s} cat /etc/{s}/build-info 2>/dev/null || true",
+                    .{ name, name },
+                )
+            else
+                try std.fmt.allocPrint(arena, "cat {s}/etc/{s}/build-info 2>/dev/null || true", .{
+                    try Fleet.nativeRoot(arena, name), name,
+                }),
             deadline.inspect,
         )) |res| {
             const info = std.mem.trim(u8, res.stdout, " \n\r\t");
@@ -1152,7 +1255,10 @@ fn runOne(
                 io,
                 opts.fleet.proxyHost(),
                 "zoxy commit",
-                "docker exec zoxy cat /etc/zoxy/zoxy-commit",
+                if (opts.fleet.isLocal())
+                    "docker exec zoxy cat /etc/zoxy/zoxy-commit"
+                else
+                    try std.fmt.allocPrint(arena, "cat {s}/etc/zoxy/zoxy-commit", .{try Fleet.nativeRoot(arena, "zoxy")}),
                 deadline.inspect,
             )) |res| {
                 // The only record of which commit produced tonight's numbers.
@@ -1188,7 +1294,7 @@ fn runOne(
             io,
             opts.fleet.proxyHost(),
             "version",
-            try versionProbe(arena, name),
+            try versionProbe(arena, opts.fleet, name),
             deadline.inspect,
         )) |res| {
             const v = std.mem.trim(u8, res.stdout, " \n\r\t");
@@ -1625,6 +1731,15 @@ fn probeExchange(w: *Io.Writer, r: *Io.Reader, path: []const u8) !void {
 
 /// Best-effort: log why `name`'s container did not start. Never fails.
 fn reportStartFailure(gpa: Allocator, arena: Allocator, io: Io, fleet: Fleet, name: []const u8) void {
+    if (!fleet.isLocal()) {
+        // The unit's output, then systemd's account (exit status, OOM kill).
+        const cmd = fleet.native(arena, std.fmt.allocPrint(arena, "logs {s} --tail-bytes 2048", .{name}) catch return) catch return;
+        if (remote.check(gpa, arena, io, fleet.proxyHost(), "logs", cmd, deadline.inspect)) |res| {
+            var scrubbed: [8192]u8 = undefined;
+            redact.log("bench: [{s}] unit log:\n{s}", .{ name, redact.scrub(&scrubbed, res.stdout[res.stdout.len -| 4096..]) });
+        } else |_| {}
+        return;
+    }
     const inspect_cmd = std.fmt.allocPrint(
         arena,
         "docker inspect {s} --format '{{{{.State.ExitCode}}}} oom={{{{.State.OOMKilled}}}} {{{{.State.Error}}}}'",
@@ -1656,7 +1771,7 @@ fn captureErrorLog(
     out_dir: []const u8,
     name: []const u8,
 ) void {
-    const cmd = errorLogCmd(arena, name) catch return;
+    const cmd = errorLogCmd(arena, fleet, name) catch return;
     // `check` for its ssh retry budget. Its failure path prints output without
     // foreign-IP scrubbing, but the exit status is `tail`'s, so that path never
     // carries content.
@@ -1703,9 +1818,7 @@ fn captureHostDiag(
     name: []const u8,
 ) void {
     const zoxy_metrics = if (std.mem.eql(u8, name, "zoxy"))
-        "echo '== zoxy /metrics'; docker exec zoxy bash -c 'exec 3<>/dev/tcp/127.0.0.1/9101 && " ++
-            "printf \"GET /metrics HTTP/1.1\\r\\nHost: admin\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && " ++
-            "cat <&3' 2>/dev/null | grep -v '^#' | grep -v ' 0$'; "
+        std.fmt.allocPrint(arena, "echo '== zoxy /metrics'; {s} | grep -v '^#' | grep -v ' 0$'; ", .{zoxyMetricsCmd(fleet)}) catch return
     else
         "";
     const cmd = std.fmt.allocPrint(
@@ -1764,8 +1877,18 @@ fn errorLogPath(name: []const u8) ?[]const u8 {
 
 /// `docker logs`, plus the in-container log file where one exists. Both `logs`
 /// and `cp` work on an exited container; `exec` would not. Access logs are
-/// excluded: huge, and not diagnostics.
-fn errorLogCmd(arena: Allocator, name: []const u8) ![]const u8 {
+/// excluded: huge, and not diagnostics. In the cloud `bench native logs`: the
+/// unit's output and systemd's account of it, and the file from the turn's
+/// /tmp, all kept after the unit stops.
+fn errorLogCmd(arena: Allocator, fleet: Fleet, name: []const u8) ![]const u8 {
+    if (!fleet.isLocal()) {
+        return fleet.native(arena, try std.fmt.allocPrint(arena, "logs {s} --tail-bytes {d}{s}{s}", .{
+            name,
+            error_log_tail_bytes,
+            if (errorLogPath(name) != null) " " else "",
+            errorLogPath(name) orelse "",
+        }));
+    }
     const logs = try std.fmt.allocPrint(
         arena,
         "echo '=== docker logs {s} ==='; docker logs {s} 2>&1 | tail -c {d}",
@@ -1783,7 +1906,7 @@ fn errorLogCmd(arena: Allocator, name: []const u8) ![]const u8 {
 test "errorLogCmd tails both streams of a possibly-dead container" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
-    const cmd = try errorLogCmd(arena_state.allocator(), "zoxy");
+    const cmd = try errorLogCmd(arena_state.allocator(), local_fleet, "zoxy");
     // `2>&1`: proxy diagnostics are on stderr.
     try std.testing.expect(std.mem.indexOf(u8, cmd, "docker logs zoxy 2>&1") != null);
     try std.testing.expect(std.mem.indexOf(u8, cmd, "tail -c 262144") != null);
@@ -1794,11 +1917,28 @@ test "errorLogCmd tails both streams of a possibly-dead container" {
 test "errorLogCmd also copies nginx's error_log, which is a file and not stderr" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
-    const cmd = try errorLogCmd(arena_state.allocator(), "nginx");
+    const cmd = try errorLogCmd(arena_state.allocator(), local_fleet, "nginx");
     // Pinned: a capture reading only `docker logs` looks like it works.
     try std.testing.expect(std.mem.indexOf(u8, cmd, "docker cp nginx:/tmp/error.log -") != null);
     try std.testing.expect(std.mem.indexOf(u8, cmd, "tar -xO") != null);
 }
+
+test "in the cloud the error log comes from the unit, with nginx's file" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings(
+        "cd bench && sudo ./bench native logs nginx --tail-bytes 262144 /tmp/error.log",
+        try errorLogCmd(arena, cloud_fleet, "nginx"),
+    );
+    try std.testing.expectEqualStrings(
+        "cd bench && sudo ./bench native logs zoxy --tail-bytes 262144",
+        try errorLogCmd(arena, cloud_fleet, "zoxy"),
+    );
+}
+
+const local_fleet: Fleet = .{ .proxy_ip = "127.0.0.1", .backend_ips = &.{"127.0.0.1"}, .ssh = null, .remote_dir = "." };
+const cloud_fleet = test_fleet;
 
 fn writeErrorLog(io: Io, arena: Allocator, out_dir: []const u8, name: []const u8, text: []const u8) void {
     const path = std.fmt.allocPrint(arena, "{s}/{s}.error.log", .{ out_dir, name }) catch return;
@@ -1822,21 +1962,31 @@ fn assertOnlyProxy(
     fleet: Fleet,
     expected: []const u8,
 ) !void {
+    // In the cloud: the bench units running, and `docker` if the engine is.
     const res = try remote.check(
         gpa,
         arena,
         io,
         fleet.proxyHost(),
         "list containers",
-        "docker ps --format '{{.Names}}'",
+        if (fleet.isLocal()) "docker ps --format '{{.Names}}'" else try fleet.native(arena, "ps"),
         deadline.inspect,
     );
+    return onlyProxy(res.stdout, expected);
+}
 
+fn onlyProxy(listing: []const u8, expected: []const u8) !void {
     var seen_expected = false;
-    var lines = std.mem.splitScalar(u8, res.stdout, '\n');
+    var lines = std.mem.splitScalar(u8, listing, '\n');
     while (lines.next()) |raw| {
         const n = std.mem.trim(u8, raw, " \r\t");
         if (n.len == 0) continue;
+        if (std.mem.eql(u8, n, "docker")) {
+            // `bench native ps`: the engine came back mid-run (an apt
+            // timer, a socket activation) and would share the measured host.
+            redact.log("bench: identity: docker is running on the proxy host while measuring \"{s}\"", .{expected});
+            return error.DockerRunning;
+        }
         if (std.mem.eql(u8, n, expected)) {
             seen_expected = true;
         } else if (isKnownProxy(n)) {
@@ -1909,6 +2059,11 @@ fn ensureTlsMaterial(
 
 /// Remove every known proxy container from the proxy host.
 fn sweepProxyHost(gpa: Allocator, arena: Allocator, io: Io, fleet: Fleet) !void {
+    if (!fleet.isLocal()) {
+        // Stops (and checks) every proxy's unit; an absent one is a no-op.
+        _ = try remote.check(gpa, arena, io, fleet.proxyHost(), "sweep proxy host", try fleet.native(arena, "stop --proxies"), deadline.teardown);
+        return;
+    }
     var cmd: std.ArrayList(u8) = .empty;
     try cmd.appendSlice(arena, "docker rm -f");
     for (cadvisor.known_proxies) |p| {
@@ -1931,8 +2086,9 @@ fn sweepProxyHost(gpa: Allocator, arena: Allocator, io: Io, fleet: Fleet) !void 
 
 fn teardownProxy(gpa: Allocator, arena: Allocator, io: Io, fleet: Fleet, name: []const u8) !void {
     // Verify the post-condition: a container ignoring SIGTERM would keep the
-    // port and answer the next proxy's probe.
-    const cmd = try std.fmt.allocPrint(
+    // port and answer the next proxy's probe. `bench native stop` checks the
+    // unit is inactive and its cgroup empty.
+    const cmd = if (!fleet.isLocal()) try fleet.native(arena, try std.fmt.allocPrint(arena, "stop {s}", .{name})) else try std.fmt.allocPrint(
         arena,
         "docker stop -t 10 {s} >/dev/null 2>&1; docker rm -f {s} >/dev/null 2>&1; " ++
             "! docker ps --format '{{{{.Names}}}}' | grep -qx {s}",
@@ -2281,13 +2437,17 @@ test "backendUp starts only origins: one per VM in cloud, the whole pool locally
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // Cloud VMs are host-networked: each starts only its own backend.
-    try std.testing.expectEqualStrings("--profile backend0 up -d --wait backend0", try test_fleet.backendUp(arena, 0));
-    try std.testing.expectEqualStrings("--profile backend3 up -d --wait backend3", try test_fleet.backendUp(arena, 3));
+    // Cloud VMs are host-networked: each starts only its own backend, as a
+    // systemd unit, never through compose.
+    try std.testing.expectEqualStrings("cd bench && sudo ./bench native up backend0", try test_fleet.backendUp(arena, 0));
+    try std.testing.expectEqualStrings("cd bench && sudo ./bench native up backend3", try test_fleet.backendUp(arena, 3));
 
     // Explicit services exclude cAdvisor even though its profile is `backend`.
-    const local: Fleet = .{ .proxy_ip = "127.0.0.1", .backend_ips = &.{"127.0.0.1"}, .ssh = null };
-    try std.testing.expectEqualStrings("--profile backend up -d --wait backend0 backend1 backend2 backend3", try local.backendUp(arena, 0));
+    const local: Fleet = .{ .proxy_ip = "127.0.0.1", .backend_ips = &.{"127.0.0.1"}, .ssh = null, .remote_dir = "." };
+    try std.testing.expectEqualStrings(
+        "cd . && docker compose -f compose.yaml --profile backend up -d --wait backend0 backend1 backend2 backend3",
+        try local.backendUp(arena, 0),
+    );
 }
 
 test "proxyPort never repeats within one suite dispatch, including a proxy's own repeat turn across profiles" {
@@ -2457,20 +2617,37 @@ test "the version probe asks the container, and falls back to the image tag" {
     const arena = arena_state.allocator();
 
     // Proxies with a version CLI are asked inside the container.
-    const hap = try versionProbe(arena, "haproxy");
+    const hap = try versionProbe(arena, local_fleet, "haproxy");
     try std.testing.expect(std.mem.indexOf(u8, hap, "docker exec haproxy haproxy -v") != null);
     // stderr folded in, first non-empty line kept (haproxy appends a blurb;
     // envoy leads with a blank line).
     try std.testing.expect(std.mem.indexOf(u8, hap, "2>&1") != null);
     try std.testing.expect(std.mem.indexOf(u8, hap, "grep -m1 .") != null);
 
-    try std.testing.expect(std.mem.indexOf(u8, try versionProbe(arena, "envoy"), "envoy --version") != null);
-    try std.testing.expect(std.mem.indexOf(u8, try versionProbe(arena, "zoxy"), "zoxy --version") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try versionProbe(arena, local_fleet, "envoy"), "envoy --version") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try versionProbe(arena, local_fleet, "zoxy"), "zoxy --version") != null);
 
     // pingora has no version flag; its image tag carries the version.
-    const ping = try versionProbe(arena, "pingora");
+    const ping = try versionProbe(arena, local_fleet, "pingora");
     try std.testing.expect(std.mem.indexOf(u8, ping, "docker inspect") != null);
     try std.testing.expect(std.mem.indexOf(u8, ping, "{{.Config.Image}}") != null);
+
+    // In the cloud: the same questions, inside the image's root.
+    try std.testing.expectEqualStrings(
+        "cd bench && sudo ./bench native run haproxy haproxy -v 2>&1 | grep -m1 .",
+        try versionProbe(arena, cloud_fleet, "haproxy"),
+    );
+    try std.testing.expectEqualStrings(
+        "cd bench && sudo ./bench native image pingora 2>/dev/null",
+        try versionProbe(arena, cloud_fleet, "pingora"),
+    );
+}
+
+test "the identity check refuses a second proxy, and docker, while measuring" {
+    try onlyProxy("backend0\nnginx\n", "nginx");
+    try std.testing.expectError(error.ProxyNotRunning, onlyProxy("backend0\n", "nginx"));
+    try std.testing.expectError(error.ForeignProxyRunning, onlyProxy("haproxy\nnginx\n", "nginx"));
+    try std.testing.expectError(error.DockerRunning, onlyProxy("nginx\ndocker\n", "nginx"));
 }
 
 test "the release pin is scoped to a run and survives between profiles" {

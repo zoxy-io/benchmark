@@ -65,7 +65,7 @@ s3://$BENCH_BUCKET/runs/<runid>/
   payload.tar          uploaded by the runner BEFORE apply; bench + compose + proxy configs
                        (`bench suite` also WRITES into the unpacked copy: proxies/tls/
                        holds the run's own self-signed ECDSA P-256 cert, generated on the
-                       proxy host before any container starts and mounted into every
+                       proxy host before any proxy starts and mounted into every
                        proxy. Nothing uploads it; it dies with the fleet.)
   boot-ok.<role>       written by each VM once cloud-init finishes (diagnoses a boot failure);
                        <role> is loadgen | proxy | backend0..backend3, one object per VM
@@ -102,13 +102,20 @@ Written by the loadgen at `~/bench/results/<runid>/<profile>/`, then tarred.
     <proxy>.ndjson                   zrk timeseries, byte-identical to the CLI's
     <proxy>.hgrm                     whole-run percentile distribution
     <proxy>.cadvisor.ndjson          {"t":..,"cpu_seconds_total":..,"mem_ws":..,"cadvisor_ms":..} @1Hz
+                                     (cloud: from `bench native exporter`, cAdvisor's format;
+                                     the name is kept for the report and history readers)
     <proxy>.error.log                the proxy's own diagnostics — see below
   c1k-tls/ ...
   c10k/ ...
 ```
 
 `<proxy>.error.log` is captured for every proxy and every outcome, after the ramp
-and before the container is removed. Two sources, each tailed to 256 KiB:
+and before the container is removed. Two sources, each tailed to 256 KiB. In the
+cloud, where the proxies run as systemd units (`bench native`,
+`bench/src/native.zig`), `bench native logs` reads the same two from the unit's
+turn directory (its stdout/stderr file, and its `/tmp`), plus systemd's own
+account of the unit (exit status, signal, OOM kill); all of it outlives the
+unit, which `bench native start` replaces only on the next start. Locally:
 
 - `docker logs <proxy> 2>&1` — where haproxy, envoy, pingora and zoxy put their
   diagnostics, and where nginx puts the startup `[emerg]` it emits *before* it
@@ -128,7 +135,7 @@ Access logs are deliberately NOT in it: every proxy writes one to
 `/tmp/access.log`, they run to millions of lines, and they are not diagnostics.
 
 It exists because run `20260901-111818` had zoxy's container vanish 109s into the
-c1k ramp — cAdvisor stopped finding it, the load generator logged 2.28M refused
+c1k ramp — cAdvisor (then the CPU/memory source) stopped finding it, the load generator logged 2.28M refused
 connections for the remaining three minutes, and nothing anywhere recorded why.
 
 It is not copied onto the Pages site: `.log` is absent from
@@ -149,8 +156,8 @@ No IP address appears in any of these. `bench` refuses to write an artifact
 containing one (see `redact.assertNoIps`).
 
 Each `profile.json` proxy record carries the build its numbers came from, read
-out of the container that actually served the ramp rather than from
-compose.yaml:
+out of the container that actually served the ramp (in the cloud, the image
+root its unit ran from) rather than from compose.yaml:
 
     version        what the running proxy answers (`haproxy -v`, `envoy
                    --version`, `zoxy --version`), or its image reference for one

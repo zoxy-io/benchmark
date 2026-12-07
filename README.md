@@ -16,7 +16,7 @@ addresses, and the summary is posted to Discord and published to Pages.
   corrected)          ONE at a time)              └─► backend3 ─┘  canned 10 KiB
       │                       │                    round-robin     body, 2
       │                       │                                    cpus each
-      │                       └── cAdvisor :8081 ── sampled at 1Hz
+      │                       └── its cgroup, :8081 ── sampled at 1Hz
       │                            (cpu + working-set, into the run's
       └── per-1s NDJSON             own artifacts — no Prometheus)
         + HdrHistogram

@@ -2,7 +2,8 @@
 # with no public addresses. CI creates the fleet, the loadgen runs the suite and
 # ships results via Object Storage, CI destroys it. `bench sweep` cleans up
 # orphans of cancelled runs by the bench=nightly label. No custom images:
-# cloud-init installs pinned docker and unpacks payload.tar.
+# cloud-init installs pinned docker (to build and export images; the services
+# run as systemd units, bench/src/native.zig) and unpacks payload.tar.
 
 resource "yandex_vpc_network" "bench" {
   name = "bench-${var.runid}"
@@ -40,7 +41,7 @@ resource "yandex_vpc_security_group" "bench" {
   name       = "bench-${var.runid}"
   network_id = yandex_vpc_network.bench.id
 
-  # Fleet-internal only: loadgen ssh to peers, cAdvisor scrapes on :8081.
+  # Fleet-internal only: loadgen ssh to peers, exporter scrapes on :8081.
   ingress {
     protocol       = "ANY"
     description    = "all intra-fleet"

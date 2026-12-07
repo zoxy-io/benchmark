@@ -6,12 +6,14 @@ what travels with them. If you are here to *run* it, see
 
 ## The design in five sentences
 
-**Containers are the deploy spec.** Each proxy is a compose service with a
+**Images are the deploy spec.** Each proxy is a compose service with a
 static config and the *same* enforced cpu/memory limits (service-level `cpus` /
 `mem_limit` — compose applies these without swarm); locally the whole stack is
 one compose project, in the cloud the very same `compose.yaml` runs across six
 VMs with a small overlay (`compose.cloud.yaml`: host networking, cpuset, peer
-IPs). **The measurement is one deterministic open-loop ramp** —
+IPs) — but not under docker: `bench native` runs each service as a systemd
+unit from its image's exported filesystem, with the same limits as cgroup
+settings, and no container engine running while anything is measured. **The measurement is one deterministic open-loop ramp** —
 `bench` (wrk2-lineage, HdrHistogram, calling zrk's `runner.run` in-process) offers `START_RATE → MAX_RATE`
 over `RAMP_SECONDS`, and keeps offering at the scheduled rate even when the proxy
 falls behind (coordinated-omission corrected), so the offered axis is analytic
@@ -88,7 +90,8 @@ is the other half, and it is the half where proxies differ.
     returns. `/tmp` is not a production path; it is the one location writable
     by all five images' users with no `mkdir` and no `chown` (envoy and haproxy
     run non-root), and the container is removed after each turn so the file
-    goes with it. One proxy gets there differently: **haproxy** has no
+    goes with it (in the cloud each turn gets a fresh `/tmp`, and the unit's
+    stdout and stderr go to a file too, never a pipe). One proxy gets there differently: **haproxy** has no
     file-path log target in its configuration language at all — syslog, a
     socket, a ring or a file descriptor — so compose redirects its fd 1 to that
     same file. Its startup `[NOTICE]` lines are on stderr, so `docker logs`
@@ -234,9 +237,12 @@ is the other half, and it is the half where proxies differ.
   (default 4 GiB) by cgroups, identical per proxy; thread counts hardcoded to 1
   (`nbthread 1`, `--concurrency 1`, `worker_processes 1`, pingora `threads=1`).
   **zoxy has no thread knob** — one event loop per process — so it runs a single
-  process. The container is pinned to core `0` (cloud overlay `cpuset`); the
-  proxy VM's spare cores go to the OS/dockerd/cAdvisor and to `docker build`
-  (zoxy compiles from source every run), never to the proxy under test.
+  process. The proxy is pinned to core `0` (cloud overlay `cpuset`, the unit's
+  `AllowedCPUs`), and `bench native isolate` keeps the rest of the host off
+  it: every other systemd slice (sshd, journald, the CPU/memory exporter) is
+  confined to the spare cores, which also take `docker build` (zoxy compiles
+  from source on test runs) before the measurement starts. The proxy's core is
+  its own, short of kernel threads and interrupts.
 - **Same ramp for every proxy**: never compare runs with different `MAX_RATE`,
   `RAMP_SECONDS` or `CONNECTIONS` — the shared offered axis depends on it.
   Recorded per run in `results/<runid>/<profile>/profile.json`.
@@ -273,6 +279,29 @@ is the other half, and it is the half where proxies differ.
     and the timeseries are unchanged, so the `c1k`, `c1k-tls` and `c1k-h2`
     series carry on; a step on that night may still be the generator. The
     hosts' UDP buffers were raised the same day, which TCP does not use.
+  - **The cloud stopped running proxies under docker (2026-12-07).** Docker
+    now only builds, pulls and exports images, and is stopped, with the
+    netfilter tables it leaves behind, before the first turn; each service
+    runs as a systemd unit from its image's filesystem (`bench native`,
+    `bench/src/native.zig`), from the same merged compose config, with the
+    same CPU quota, core, memory limit, ulimits, environment, mounts,
+    entrypoint and user. What the proxies no longer pay for, all of it
+    noise or overhead outside the proxy: **conntrack** on every packet
+    (dockerd's nat and `ct state` rules keep it on for the whole host even
+    with host networking; with them gone the kernel tracks nothing),
+    **the healthcheck** (docker ran it every 30 s inside the proxy's cgroup,
+    on its core, as a request in its access log, through the whole ramp; it
+    now runs only until the unit is up, from outside the cgroup),
+    **dockerd, containerd and cAdvisor** sharing the host (and cAdvisor its
+    1 Hz cgroup walk, now one read of the unit's `cpu.stat` and
+    `memory.stat` by `bench native exporter` on a spare core), **seccomp**
+    on every syscall, and **overlayfs** under the image's files. CPU and
+    memory are read from the same kernel counters as before (cAdvisor's
+    working set is the cgroup's usage minus inactive file pages, and so is
+    the exporter's). Every proxy moves together, but not by the same
+    amount: the more syscalls and connections a proxy spends per request,
+    the more it gains, so the trend steps on that night and the gaps
+    between proxies may move too.
   - **`MAX_RATE` moved once, from 100k to 40k (2026-11-15), right after the
     body did.** At 10 KiB the fastest knee on record is zoxy's 27.2k, so
     100k spent most of each ramp in overload; 40k keeps 1.5x over that best
@@ -282,8 +311,9 @@ is the other half, and it is the half where proxies differ.
     within a few percent of 40k hit the ceiling, not its knee: raise
     `max_rate` before believing it.
 - **zoxy runs io_uring**: Docker's default seccomp has denied `io_uring_*` since
-  engine 25.0. `proxies/zoxy/seccomp-iouring.json` is the default profile *plus*
-  those three syscalls — not `unconfined`. If io_uring init fails zoxy exits at
+  engine 25.0. Locally `proxies/zoxy/seccomp-iouring.json` is the default
+  profile *plus* those three syscalls — not `unconfined`. In the cloud no proxy
+  runs under a seccomp filter at all (see below). If io_uring init fails zoxy exits at
   startup and the driver fails the run loudly. (The libxev rewrite dropped the
   vendored OpenSSL, so zoxy builds and runs on ARM natively — io_uring just
   can't be *emulated*.)

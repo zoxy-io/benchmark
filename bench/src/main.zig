@@ -11,6 +11,7 @@
 //!   bench notify  <rundir>           CI runner    -> Discord embed + attachment
 //!   bench sweep                      CI runner    delete orphaned VMs by label
 //!   bench wait    <runid>            CI runner    poll for DONE, tail the log
+//!   bench native  <verb>             fleet hosts  run services as systemd units (native.zig)
 //!
 //! report/index/notify also build standalone as `bench-publish`
 //! (publish_main.zig) for publish.yml.
@@ -35,6 +36,7 @@ pub const discord = @import("discord.zig");
 pub const commands = @import("commands.zig");
 pub const index = @import("index.zig");
 pub const render = @import("render.zig");
+pub const native = @import("native.zig");
 
 const usage =
     \\usage: bench <command> [options]
@@ -47,6 +49,7 @@ const usage =
     \\  sweep                                            delete orphaned fleet VMs
     \\  wait    <runid> [--max-wait-s <n>]                await the self-driving run
     \\  ramp    --profile .. --proxy .. --target ..      one proxy's ramp (spawned by `suite`)
+    \\  native  <verb> ...                              a fleet host's runtime (`bench native` for verbs)
     \\
 ;
 
@@ -78,6 +81,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "notify")) return render.cmdNotify(init, rest);
     if (std.mem.eql(u8, cmd, "index")) return render.cmdIndex(init, rest);
     if (std.mem.eql(u8, cmd, "ramp")) return cmdRamp(init, rest);
+    if (std.mem.eql(u8, cmd, "native")) return native.dispatch(init, rest);
 
     std.debug.print("bench: unknown command '{s}'\n\n{s}", .{ cmd, usage });
     std.process.exit(2);
