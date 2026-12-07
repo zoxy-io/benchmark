@@ -21,6 +21,8 @@ x-proxy-common: &proxy-common
     nofile:
       soft: 1048576
       hard: 1048576
+  sysctls:
+      net.core.somaxconn: 65535
   restart: "no"
   # All four members: a half-ready pool means refused connections.
   depends_on:
